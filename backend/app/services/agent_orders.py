@@ -1,0 +1,328 @@
+from __future__ import annotations
+
+import re
+import secrets
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from app.core.config import Settings, settings
+from app.core.errors import BusinessError
+from app.integrations.llm import FACT_KEYS, IntentParserProtocol, build_intent_parser
+from app.integrations.mcd_mcp.errors import McpCreateUnknownResultError, McpError
+from app.integrations.mcd_mcp.schemas import McpClientProtocol
+from app.integrations.mcd_mcp.tools import McpToolAdapter
+from app.models import AgentStatus, BusinessOrder, OrderEvent, ProductVariant, SaleProduct
+from app.services.orders import product_snapshot
+
+
+def utcnow() -> datetime:
+    return datetime.now(UTC)
+
+
+def _normalized(value: str) -> str:
+    return re.sub(r"[\s\-+，,。:：]", "", value).lower()
+
+
+def _candidate_id(candidate: dict[str, Any]) -> str:
+    for key in ("storeId", "store_id", "storeCode", "store_code", "productCode", "product_code", "id", "code"):
+        value = candidate.get(key)
+        if value is not None:
+            return str(value)
+    raise BusinessError("MCP_SCHEMA_CHANGED", "MCP 候选结果未返回稳定标识。", 502)
+
+
+def _candidate_name(candidate: dict[str, Any]) -> str:
+    for key in ("displayName", "display_name", "name", "title"):
+        if isinstance(candidate.get(key), str):
+            return candidate[key]
+    return _candidate_id(candidate)
+
+
+def _records(payload: dict[str, Any], keys: tuple[str, ...]) -> list[dict[str, Any]]:
+    for key in keys:
+        value = payload.get(key)
+        if isinstance(value, list):
+            return [item for item in value if isinstance(item, dict)]
+        if isinstance(value, dict):
+            nested = _records(value, keys)
+            if nested:
+                return nested
+    return []
+
+
+def _cent_value(payload: dict[str, Any]) -> int:
+    for key in ("totalCents", "total_cents", "payCents", "pay_cents", "finalPriceCents", "final_price_cents"):
+        value = payload.get(key)
+        if isinstance(value, int) and value >= 0:
+            return value
+    raise BusinessError("MCP_PRICE_SCHEMA_CHANGED", "calculate-price 未返回可识别的分单位最终价格。", 502)
+
+
+def _value(payload: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        value = payload.get(key)
+        if value is not None:
+            return str(value)
+    return None
+
+
+class AgentOrderService:
+    def __init__(self, db: Session, client: McpClientProtocol, parser: IntentParserProtocol | None = None, config: Settings = settings) -> None:
+        self.db = db
+        self.client = client
+        self.tools = McpToolAdapter(client)
+        self.parser = parser or build_intent_parser(config)
+        self.config = config
+
+    def _order(self, order_id: int) -> BusinessOrder:
+        order = self.db.get(BusinessOrder, order_id)
+        if not order:
+            raise BusinessError("ORDER_NOT_FOUND", "订单不存在。", 404)
+        return order
+
+    def _event(self, order: BusinessOrder, event_type: str, old: str | None, new: str | None, message: str, metadata: dict[str, Any] | None = None) -> None:
+        self.db.add(OrderEvent(order_id=order.id, event_type=event_type, old_status=old, new_status=new, operator_type="admin", operator_id="admin", message=message, metadata_json=metadata or {}))
+
+    def _set(self, order: BusinessOrder, status: AgentStatus, event_type: str, message: str, *, fields: dict[str, Any] | None = None, metadata: dict[str, Any] | None = None) -> BusinessOrder:
+        old = order.agent_status
+        for field, value in (fields or {}).items():
+            setattr(order, field, value)
+        order.agent_status = status.value
+        trace = list(order.agent_trace or [])
+        trace.append({"at": utcnow().isoformat(), "event": event_type, "message": message})
+        order.agent_trace = trace
+        self._event(order, event_type, old, status.value, message, metadata)
+        self.db.commit()
+        self.db.refresh(order)
+        return order
+
+    def _error(self, order: BusinessOrder, code: str, message: str) -> None:
+        if order.agent_status != AgentStatus.ERROR.value:
+            self._set(order, AgentStatus.ERROR, "AGENT_ERROR", message, metadata={"code": code})
+
+    async def _call_tool(self, order: BusinessOrder, capability: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Make one MCP call while persisting an auditable, bounded Agent step."""
+        steps = sum(1 for item in (order.agent_trace or []) if item.get("event") == "MCP_TOOL_CALLED")
+        if steps >= self.config.max_agent_steps:
+            raise BusinessError("AGENT_STEP_LIMIT", f"单笔订单最多允许 {self.config.max_agent_steps} 次 MCP 调用。", 409)
+        current_status = AgentStatus(order.agent_status)
+        self._set(order, current_status, "MCP_TOOL_CALLED", f"调用 MCP 能力：{capability}。", metadata={"capability": capability, "step": steps + 1})
+        return await self.tools.call(capability, arguments)
+
+    def _match_variant(self, raw_request: str, requested_variant_id: int | None) -> ProductVariant:
+        if requested_variant_id:
+            variant = self.db.get(ProductVariant, requested_variant_id)
+            if variant and variant.is_active:
+                return variant
+            raise BusinessError("VARIANT_NOT_FOUND", "指定的闲鱼 SKU 不存在或已停用。", 404)
+        text = _normalized(raw_request)
+        ranked: list[tuple[int, ProductVariant]] = []
+        for variant in self.db.scalars(select(ProductVariant).where(ProductVariant.is_active.is_(True))).all():
+            hints = list(variant.match_hints or []) + [variant.main_product_name, variant.side_product_name, variant.drink_product_name]
+            score = sum(1 for hint in hints if hint and _normalized(hint) in text)
+            ranked.append((score, variant))
+        ranked.sort(key=lambda item: item[0], reverse=True)
+        if not ranked or ranked[0][0] < 2 or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
+            raise BusinessError("VARIANT_NEEDS_CONFIRMATION", "无法唯一匹配闲鱼 SKU，请在后台选择精确套餐后重试。", 409)
+        return ranked[0][1]
+
+    def create_agent_order(self, xianyu_order_no: str, xianyu_sale_price: int, raw_request: str, product_variant_id: int | None) -> BusinessOrder:
+        variant = self._match_variant(raw_request, product_variant_id)
+        product = self.db.get(SaleProduct, variant.sale_product_id)
+        if not product or not product.is_active:
+            raise BusinessError("PRODUCT_NOT_ACTIVE", "关联的销售商品不存在或已停用。", 409)
+        order = BusinessOrder(
+            public_token=secrets.token_urlsafe(32), xianyu_order_no=xianyu_order_no, sale_product_id=product.id, product_variant_id=variant.id,
+            sale_price_snapshot=xianyu_sale_price, expected_cost_snapshot=variant.expected_cost, max_fulfillment_cost_snapshot=variant.max_fulfillment_cost,
+            product_snapshot=product_snapshot(product, variant), raw_customer_request=raw_request, xianyu_sale_price=xianyu_sale_price,
+            agent_status=AgentStatus.RECEIVED.value, agent_trace=[],
+        )
+        self.db.add(order)
+        self.db.flush()
+        self._event(order, "ORDER_CREATED", None, AgentStatus.RECEIVED.value, "创建卖家侧 Agent 订单。")
+        try:
+            self.db.commit()
+        except IntegrityError as error:
+            self.db.rollback()
+            raise BusinessError("DUPLICATE_XIANYU_ORDER", "该闲鱼订单号已经存在。", 409) from error
+        self.db.refresh(order)
+        return order
+
+    async def run(self, order_id: int) -> BusinessOrder:
+        order = self._order(order_id)
+        if order.agent_status not in {AgentStatus.RECEIVED.value, AgentStatus.RESOLVING_STORE.value, AgentStatus.RESOLVING_MEAL.value, AgentStatus.RESOLVING_CONFIGURATION.value, AgentStatus.CALCULATING_PRICE.value}:
+            raise BusinessError("INVALID_AGENT_STATE", f"订单当前为 {order.agent_status}，不能继续处理。", 409)
+        try:
+            intent = order.parsed_customer_request or await self.parser.parse(order.raw_customer_request)
+            if FACT_KEYS.intersection(intent):
+                raise BusinessError("LLM_FACT_INJECTION", "意图解析包含 ProductCode、价格或门店 ID 等 MCP 事实字段。", 400)
+            if not intent.get("store_query"):
+                raise BusinessError("STORE_QUERY_REQUIRED", "客户需求中缺少可查询的门店信息。")
+            if not intent.get("meal_query"):
+                raise BusinessError("MEAL_QUERY_REQUIRED", "客户需求中缺少可查询的套餐信息。")
+            if not order.parsed_customer_request:
+                order = self._set(order, AgentStatus.RESOLVING_STORE, "AGENT_STARTED", "已解析客户自然语言需求。", fields={"parsed_customer_request": intent})
+            if not order.resolved_store or not isinstance(order.resolved_store.get("selected"), dict):
+                store_result = await self._call_tool(order, "search_stores", {"query": intent["store_query"]})
+                stores = _records(store_result, ("stores", "restaurants", "items", "data"))
+                if len(stores) != 1:
+                    return self._set(order, AgentStatus.NEEDS_STORE_CONFIRMATION, "STORE_NEEDS_CONFIRMATION", "门店候选不唯一，请管理员选择。", fields={"resolved_store": {"candidates": stores}})
+                order = self._set(order, AgentStatus.RESOLVING_MEAL, "STORE_RESOLVED", f"已确认门店：{_candidate_name(stores[0])}。", fields={"resolved_store": {"selected": stores[0], "candidates": stores}})
+            store = order.resolved_store["selected"]
+            store_id = _candidate_id(store)
+            if not order.resolved_items or not isinstance(order.resolved_items.get("selected_meal"), dict):
+                menu_result = await self._call_tool(order, "get_menu", {"store_id": store_id})
+                menu = _records(menu_result, ("products", "menu", "items", "data"))
+                candidates = self._meal_candidates(menu, intent)
+                if len(candidates) != 1:
+                    return self._set(order, AgentStatus.NEEDS_MEAL_CONFIRMATION, "MEAL_NEEDS_CONFIRMATION", "套餐候选不唯一，请管理员选择。", fields={"resolved_items": {"meal_candidates": candidates}})
+                order = self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"已从当前门店菜单确认套餐：{_candidate_name(candidates[0])}。", fields={"resolved_items": {"selected_meal": candidates[0], "meal_candidates": candidates}})
+            meal = order.resolved_items["selected_meal"]
+            product_code = _candidate_id(meal)
+            detail = await self._call_tool(order, "get_meal_detail", {"store_id": store_id, "product_code": product_code})
+            customizations = self._validate_configuration(detail, intent)
+            resolved_items = {**(order.resolved_items or {}), "selected_meal": meal, "meal_detail": detail, "product_code": product_code, "customizations": customizations, "takeaway_type": intent.get("takeaway_type", "")}
+            order = self._set(order, AgentStatus.CALCULATING_PRICE, "CONFIGURATION_RESOLVED", "套餐组成和个性化要求均已由 MCP 菜单验证。", fields={"resolved_items": resolved_items})
+            quote = await self._call_tool(order, "calculate_price", {"store_id": store_id, "product_code": product_code, "customizations": customizations, "takeaway_type": intent.get("takeaway_type", "")})
+            price = _cent_value(quote)
+            profit = (order.xianyu_sale_price or 0) - price
+            fields = {"price_quote": quote, "mcd_calculated_price": price, "expected_profit": profit}
+            order = self._set(order, AgentStatus.CALCULATING_PRICE, "PRICE_CALCULATED", "MCP calculate-price 已返回真实订单价格。", fields=fields)
+            if profit < self.config.min_profit_cents:
+                return self._set(order, AgentStatus.PROFIT_GUARD_BLOCKED, "PROFIT_GUARD_BLOCKED", "利润保护触发，已阻止创建订单。", metadata={"min_profit_cents": self.config.min_profit_cents, "expected_profit": profit})
+            return self._set(order, AgentStatus.AWAITING_CONFIRMATION, "ORDER_PREVIEW_READY", "价格已由 MCP calculate-price 返回，等待管理员确认创建订单。")
+        except BusinessError as error:
+            self._error(order, error.detail["code"], error.detail["message"])
+            raise
+        except McpError as error:
+            self._error(order, error.code, error.message)
+            raise BusinessError(error.code, error.message, 502) from error
+
+    @staticmethod
+    def _meal_candidates(menu: list[dict[str, Any]], intent: dict[str, Any]) -> list[dict[str, Any]]:
+        query = _normalized(str(intent.get("meal_query", "")))
+        matched = [item for item in menu if query and query in _normalized(_candidate_name(item))]
+        return matched
+
+    @staticmethod
+    def _validate_configuration(detail: dict[str, Any], intent: dict[str, Any]) -> list[dict[str, str]]:
+        detail_text = _normalized(str(detail))
+        for field in ("main", "side", "drink"):
+            requested = str(intent.get(field, ""))
+            if requested and _normalized(requested) not in detail_text:
+                raise BusinessError("ORIGINAL_CONFIGURATION_UNAVAILABLE", f"当前门店套餐未包含客户要求的「{requested}」，系统不会自动替换。", 409)
+        options = _records(detail, ("customizations", "modifications", "options", "data"))
+        resolved: list[dict[str, str]] = []
+        for requested in intent.get("customizations", []):
+            desired = _normalized(str(requested))
+            match = next((item for item in options if desired in _normalized(_candidate_name(item)) or _normalized(_candidate_name(item)) in desired), None)
+            if not match:
+                raise BusinessError("CONFIGURATION_INVALID", f"当前商品没有找到合法的「{requested}」配置。", 409)
+            resolved.append({"code": _candidate_id(match), "name": _candidate_name(match)})
+        return resolved
+
+    async def select_store(self, order_id: int, candidate_id: str) -> BusinessOrder:
+        order = self._order(order_id)
+        if order.agent_status != AgentStatus.NEEDS_STORE_CONFIRMATION.value:
+            raise BusinessError("INVALID_AGENT_STATE", "当前订单不需要选择门店。", 409)
+        candidates = (order.resolved_store or {}).get("candidates", [])
+        selected = next((item for item in candidates if isinstance(item, dict) and _candidate_id(item) == candidate_id), None)
+        if not selected:
+            raise BusinessError("INVALID_STORE_SELECTION", "所选门店不在 MCP 返回的候选范围内。", 400)
+        self._set(order, AgentStatus.RESOLVING_MEAL, "STORE_RESOLVED", f"管理员确认门店：{_candidate_name(selected)}。", fields={"resolved_store": {"selected": selected, "candidates": candidates}})
+        return await self.run(order_id)
+
+    async def select_meal(self, order_id: int, candidate_id: str) -> BusinessOrder:
+        order = self._order(order_id)
+        if order.agent_status != AgentStatus.NEEDS_MEAL_CONFIRMATION.value:
+            raise BusinessError("INVALID_AGENT_STATE", "当前订单不需要选择套餐。", 409)
+        candidates = (order.resolved_items or {}).get("meal_candidates", [])
+        selected = next((item for item in candidates if isinstance(item, dict) and _candidate_id(item) == candidate_id), None)
+        if not selected:
+            raise BusinessError("INVALID_MEAL_SELECTION", "所选套餐不在 MCP 返回的候选范围内。", 400)
+        self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"管理员确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": {"selected_meal": selected, "meal_candidates": candidates}})
+        return await self.run(order_id)
+
+    def override_profit_guard(self, order_id: int, confirmed: bool) -> BusinessOrder:
+        order = self._order(order_id)
+        if order.agent_status != AgentStatus.PROFIT_GUARD_BLOCKED.value:
+            raise BusinessError("INVALID_AGENT_STATE", "当前订单未触发利润保护。", 409)
+        if not confirmed:
+            raise BusinessError("PROFIT_GUARD_CONFIRMATION_REQUIRED", "请明确确认强制继续。", 409)
+        return self._set(order, AgentStatus.AWAITING_CONFIRMATION, "PROFIT_GUARD_OVERRIDDEN", "管理员明确覆盖利润保护，仍需确认创建订单。")
+
+    async def create_order(self, order_id: int, confirmed: bool) -> BusinessOrder:
+        order = self._order(order_id)
+        if not confirmed:
+            raise BusinessError("CREATE_CONFIRMATION_REQUIRED", "必须由管理员确认后才允许创建麦当劳订单。", 409)
+        if order.agent_status != AgentStatus.AWAITING_CONFIRMATION.value:
+            raise BusinessError("INVALID_AGENT_STATE", "订单未处于人工确认阶段，不能创建。", 409)
+        if self.client.is_live and not self.config.allow_live_order_creation:
+            raise BusinessError("LIVE_ORDER_CREATION_DISABLED", "ALLOW_LIVE_ORDER_CREATION=false，系统已阻止真实建单。", 403)
+        attempt_id = secrets.token_urlsafe(18)
+        now = utcnow()
+        locked = self.db.execute(update(BusinessOrder).where(BusinessOrder.id == order.id, BusinessOrder.agent_status == AgentStatus.AWAITING_CONFIRMATION.value, BusinessOrder.create_order_requested_at.is_(None)).values(agent_status=AgentStatus.CREATING_ORDER.value, create_order_requested_at=now, creation_attempt_id=attempt_id, updated_at=now))
+        if locked.rowcount != 1:
+            self.db.rollback()
+            raise BusinessError("CREATE_ALREADY_REQUESTED", "该订单已经发起过 create-order，禁止重复创建。", 409)
+        self._event(order, "ORDER_CREATE_CONFIRMED", AgentStatus.AWAITING_CONFIRMATION.value, AgentStatus.CREATING_ORDER.value, "管理员确认创建麦当劳订单。")
+        self.db.commit()
+        self.db.refresh(order)
+        resolved = order.resolved_items or {}
+        selected_store = (order.resolved_store or {}).get("selected")
+        if not isinstance(selected_store, dict) or not resolved.get("product_code"):
+            self._error(order, "ORDER_PREVIEW_MISSING", "订单预览数据缺失。")
+            raise BusinessError("ORDER_PREVIEW_MISSING", "订单预览数据缺失，不能创建。", 409)
+        try:
+            created = await self._call_tool(order, "create_order", {"store_id": _candidate_id(selected_store), "product_code": str(resolved["product_code"]), "customizations": list(resolved.get("customizations", [])), "takeaway_type": str(resolved.get("takeaway_type", ""))})
+        except McpCreateUnknownResultError as error:
+            self._set(order, AgentStatus.UNKNOWN_CREATE_RESULT, "UNKNOWN_CREATE_RESULT", "create-order 结果未知，系统没有重试。请人工查询历史订单。")
+            raise BusinessError(error.code, "create-order 结果未知，禁止自动重试。", 502) from error
+        except McpError as error:
+            self._error(order, error.code, error.message)
+            raise BusinessError(error.code, error.message, 502) from error
+        mcd_order_id = _value(created, "orderId", "order_id")
+        pay_url = _value(created, "payH5Url", "pay_h5_url")
+        if not mcd_order_id or not pay_url:
+            self._set(order, AgentStatus.UNKNOWN_CREATE_RESULT, "UNKNOWN_CREATE_RESULT", "create-order 返回缺少订单标识或支付链接，禁止重试。")
+            raise BusinessError("UNKNOWN_CREATE_RESULT", "create-order 返回不完整，禁止重试。", 502)
+        created_order = self._set(order, AgentStatus.AWAITING_PAYMENT, "MCD_ORDER_CREATED", "麦当劳订单已创建，等待管理员本人支付。", fields={"mcd_order_id": mcd_order_id, "mcd_order_no": mcd_order_id, "mcd_pay_id": _value(created, "payId", "pay_id"), "mcd_pay_url": pay_url}, metadata={"mcd_order_id": mcd_order_id})
+        self._event(created_order, "PAYMENT_LINK_GENERATED", AgentStatus.AWAITING_PAYMENT.value, AgentStatus.AWAITING_PAYMENT.value, "已生成仅管理员可见的支付链接。")
+        self.db.commit()
+        return created_order
+
+    async def query_order(self, order_id: int) -> BusinessOrder:
+        order = self._order(order_id)
+        if not order.mcd_order_id:
+            raise BusinessError("MCD_ORDER_NOT_CREATED", "尚未创建麦当劳订单，不能查询。", 409)
+        try:
+            provider = await self._call_tool(order, "query_order", {"order_id": order.mcd_order_id})
+        except McpError as error:
+            raise BusinessError(error.code, error.message, 502) from error
+        raw_status = _value(provider, "status", "orderStatus", "order_status") or "UNKNOWN"
+        pickup_code = _value(provider, "pickupCode", "pickup_code")
+        lowered = raw_status.lower()
+        status = AgentStatus.FULFILLED if pickup_code else (AgentStatus.PAID if any(word in lowered for word in ("paid", "支付", "制作", "完成")) else AgentStatus.AWAITING_PAYMENT)
+        current_status = AgentStatus(order.agent_status) if order.agent_status in AgentStatus._value2member_map_ else AgentStatus.AWAITING_PAYMENT
+        self._set(order, current_status, "ORDER_STATUS_QUERIED", "已从 MCP 查询订单状态。", fields={"provider_order_status": raw_status, "provider_raw_status": provider})
+        order = self._order(order_id)
+        event = "PICKUP_CODE_RECEIVED" if pickup_code else "ORDER_STATUS_QUERIED"
+        return self._set(order, status, event, "已从 MCP 查询订单状态。", fields={"provider_order_status": raw_status, "provider_raw_status": provider, "pickup_code": pickup_code or order.pickup_code}, metadata={"provider_order_status": raw_status, "pickup_code_received": bool(pickup_code)})
+
+    def admin_payload(self, order: BusinessOrder, *, include_pay_url: bool = True) -> dict[str, Any]:
+        return {
+            "id": order.id, "xianyu_order_no": order.xianyu_order_no, "agent_status": order.agent_status,
+            "raw_customer_request": order.raw_customer_request, "parsed_customer_request": order.parsed_customer_request,
+            "product_snapshot": order.product_snapshot, "resolved_store": order.resolved_store, "resolved_items": order.resolved_items,
+            "price_quote": order.price_quote, "xianyu_sale_price": order.xianyu_sale_price,
+            "mcd_calculated_price": order.mcd_calculated_price, "expected_profit": order.expected_profit,
+            "mcd_order_id": order.mcd_order_id, "mcd_pay_id": order.mcd_pay_id,
+            "mcd_pay_url": order.mcd_pay_url if include_pay_url else None, "provider_order_status": order.provider_order_status,
+            "provider_raw_status": order.provider_raw_status if include_pay_url else None,
+            "pickup_code": order.pickup_code, "agent_trace": order.agent_trace, "creation_attempt_id": order.creation_attempt_id,
+            "create_order_requested_at": order.create_order_requested_at, "created_at": order.created_at,
+        }

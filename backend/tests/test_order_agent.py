@@ -1,0 +1,185 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+from fastapi import HTTPException
+from sqlalchemy import select
+
+from app.core.config import Settings
+from app.api.customer import public_order_payload
+from app.integrations.llm import RuleBasedIntentParser
+from app.integrations.mcd_mcp.fake import FakeMcDonaldsMCPClient
+from app.integrations.mcd_mcp.client import McpRegistry
+from app.integrations.mcd_mcp.errors import McpConnectionError
+from app.models import AgentStatus, ProductVariant
+from app.services.agent_orders import AgentOrderService
+
+
+REQUEST = """广州五山店
+麦金卡四件套
+麦辣鸡腿堡
+中薯
+中杯可乐
+可乐少冰
+店内取餐"""
+
+
+def run(awaitable):
+    return asyncio.run(awaitable)
+
+
+def make_service(db, fake: FakeMcDonaldsMCPClient | None = None, **config_values):
+    config = Settings(min_profit_cents=100, **config_values)
+    return AgentOrderService(db, fake or FakeMcDonaldsMCPClient(), RuleBasedIntentParser(), config)
+
+
+def agent_order(db, service, number: str = "AGENT001"):
+    variant = db.scalar(select(ProductVariant).where(ProductVariant.variant_code == "V1"))
+    return service.create_agent_order(number, 1300, REQUEST, variant.id)
+
+
+def code(error: HTTPException) -> str:
+    return error.detail["code"]
+
+
+def test_rule_parser_extracts_intent_only():
+    intent = run(RuleBasedIntentParser().parse(REQUEST))
+    assert intent["store_query"] == "广州五山店"
+    assert intent["meal_query"] == "麦金卡四件套"
+    assert intent["customizations"] == ["可乐少冰"]
+    assert "product_code" not in intent
+
+
+def test_agent_full_mock_preview_and_profit(db):
+    service = make_service(db)
+    order = run(service.run(agent_order(db, service).id))
+    assert order.agent_status == AgentStatus.AWAITING_CONFIRMATION
+    assert order.mcd_calculated_price == 1200
+    assert order.expected_profit == 100
+    assert order.resolved_items["product_code"] == "COMBO_GOLD_A"
+    assert order.resolved_items["customizations"] == [{"code": "LESS_ICE", "name": "少冰"}]
+
+
+def test_multiple_store_and_meal_candidates_require_confirmation(db):
+    stores = [{"storeId": "A", "name": "五山店"}, {"storeId": "B", "name": "五山地铁站店"}]
+    service = make_service(db, FakeMcDonaldsMCPClient(stores=stores))
+    order = run(service.run(agent_order(db, service, "AGENT002").id))
+    assert order.agent_status == AgentStatus.NEEDS_STORE_CONFIRMATION
+    assert len(order.resolved_store["candidates"]) == 2
+
+    menu = [{"productCode": "A", "name": "麦金卡四件套"}, {"productCode": "B", "name": "麦金卡四件套（其他）"}]
+    service = make_service(db, FakeMcDonaldsMCPClient(menu=menu))
+    order = run(service.run(agent_order(db, service, "AGENT003").id))
+    assert order.agent_status == AgentStatus.NEEDS_MEAL_CONFIRMATION
+    assert len(order.resolved_items["meal_candidates"]) == 2
+
+
+def test_llm_fact_injection_and_invalid_customization_are_rejected(db):
+    class UnsafeParser:
+        async def parse(self, raw_request: str):
+            return {"store_query": "广州五山店", "meal_query": "麦金卡四件套", "product_code": "NOT_FROM_MCP"}
+
+    fake = FakeMcDonaldsMCPClient()
+    service = AgentOrderService(db, fake, UnsafeParser(), Settings(min_profit_cents=100))
+    with pytest.raises(HTTPException) as injection:
+        run(service.run(agent_order(db, service, "AGENT004").id))
+    assert code(injection.value) == "LLM_FACT_INJECTION"
+
+    invalid_detail = FakeMcDonaldsMCPClient().detail
+    invalid_detail["customizations"] = []
+    service = make_service(db, FakeMcDonaldsMCPClient(detail=invalid_detail))
+    with pytest.raises(HTTPException) as customization:
+        run(service.run(agent_order(db, service, "AGENT005").id))
+    assert code(customization.value) == "CONFIGURATION_INVALID"
+
+
+def test_profit_guard_blocks_and_can_require_explicit_override(db):
+    service = make_service(db, FakeMcDonaldsMCPClient(price_cents=1301))
+    order = run(service.run(agent_order(db, service, "AGENT006").id))
+    assert order.agent_status == AgentStatus.PROFIT_GUARD_BLOCKED
+    with pytest.raises(HTTPException) as confirmation:
+        service.override_profit_guard(order.id, False)
+    assert code(confirmation.value) == "PROFIT_GUARD_CONFIRMATION_REQUIRED"
+    assert service.override_profit_guard(order.id, True).agent_status == AgentStatus.AWAITING_CONFIRMATION
+
+
+def test_create_requires_preview_confirmation_is_idempotent_and_keeps_payment_admin_only(db):
+    fake = FakeMcDonaldsMCPClient()
+    service = make_service(db, fake)
+    order = agent_order(db, service, "AGENT007")
+    with pytest.raises(HTTPException) as direct:
+        run(service.create_order(order.id, True))
+    assert code(direct.value) == "INVALID_AGENT_STATE"
+
+    order = run(service.run(order.id))
+    with pytest.raises(HTTPException) as unconfirmed:
+        run(service.create_order(order.id, False))
+    assert code(unconfirmed.value) == "CREATE_CONFIRMATION_REQUIRED"
+    created = run(service.create_order(order.id, True))
+    assert created.agent_status == AgentStatus.AWAITING_PAYMENT
+    assert fake.create_calls == 1
+    with pytest.raises(HTTPException) as repeated:
+        run(service.create_order(order.id, True))
+    assert code(repeated.value) == "INVALID_AGENT_STATE"
+    assert fake.create_calls == 1
+    assert service.admin_payload(created, include_pay_url=False)["mcd_pay_url"] is None
+
+
+def test_create_timeout_is_unknown_and_is_never_retried(db):
+    fake = FakeMcDonaldsMCPClient(create_timeout=True)
+    service = make_service(db, fake)
+    order = run(service.run(agent_order(db, service, "AGENT008").id))
+    with pytest.raises(HTTPException) as timeout:
+        run(service.create_order(order.id, True))
+    assert code(timeout.value) == "UNKNOWN_CREATE_RESULT"
+    assert fake.create_calls == 1
+    assert service._order(order.id).agent_status == AgentStatus.UNKNOWN_CREATE_RESULT
+
+
+def test_query_order_updates_provider_status_and_pickup_code(db):
+    service = make_service(db)
+    order = run(service.run(agent_order(db, service, "AGENT009").id))
+    created = run(service.create_order(order.id, True))
+    queried = run(service.query_order(created.id))
+    assert queried.provider_order_status == "待支付"
+    assert queried.pickup_code == "A037"
+    assert queried.agent_status == AgentStatus.FULFILLED
+
+
+def test_live_creation_switch_blocks_a_live_client_and_public_payload_has_no_payment_url(db):
+    fake = FakeMcDonaldsMCPClient()
+    fake.is_live = True
+    service = make_service(db, fake, allow_live_order_creation=False)
+    order = run(service.run(agent_order(db, service, "AGENT010").id))
+    with pytest.raises(HTTPException) as blocked:
+        run(service.create_order(order.id, True))
+    assert code(blocked.value) == "LIVE_ORDER_CREATION_DISABLED"
+
+    fake.is_live = False
+    created = run(service.create_order(order.id, True))
+    public = public_order_payload(created)
+    assert "mcd_pay_url" not in public
+    assert "payH5Url" not in str(public)
+
+
+def test_mcp_token_is_redacted_from_health_errors():
+    class FailingClient(FakeMcDonaldsMCPClient):
+        async def list_tools(self):
+            raise McpConnectionError("upstream rejected Bearer secret-do-not-leak")
+
+    health = run(McpRegistry(FailingClient(), "secret-do-not-leak").refresh_health())
+    assert health.connected is False
+    assert "secret-do-not-leak" not in (health.error or "")
+    assert "[REDACTED]" in (health.error or "")
+
+
+def test_agent_enforces_persisted_mcp_step_limit(db):
+    service = make_service(db, max_agent_steps=1)
+    order = agent_order(db, service, "AGENT011")
+    with pytest.raises(HTTPException) as limited:
+        run(service.run(order.id))
+    assert code(limited.value) == "AGENT_STEP_LIMIT"
+    saved = service._order(order.id)
+    assert saved.agent_status == AgentStatus.ERROR
+    assert len([item for item in saved.agent_trace if item["event"] == "MCP_TOOL_CALLED"]) == 1

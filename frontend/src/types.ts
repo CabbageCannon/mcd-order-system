@@ -72,7 +72,18 @@ export interface AdminOrder {
   events?: OrderEvent[]
 }
 export interface OrderEvent { id: number; event_type: string; old_status: string | null; new_status: string | null; message: string; created_at: string; metadata: Record<string, unknown> }
-export interface Dashboard { today_orders: number; today_fulfilled: number; pending_customer: number; pending_fulfillment: number; processing: number; refund_related: number; today_sales: number; today_cost: number; today_profit: number; total_profit: number }
+export interface Dashboard { today_orders: number; today_fulfilled: number; pending_customer: number; pending_fulfillment: number; processing: number; refund_related: number; today_sales: number; today_cost: number; today_profit: number; total_profit: number; today_agent_orders: number; mcd_orders_created: number; agent_paid_or_fulfilled: number; agent_awaiting_payment: number; today_xianyu_sales: number; today_mcd_cost: number; today_agent_profit: number }
 export interface AvailabilitySetting { variant_id: number; is_available: boolean; unavailable_reason: string; missing_items: string[] }
 export interface AdminCustomizationGroup extends CustomizationGroup { id: number; store_code: string; variant_id: number; is_active: boolean }
 
+export type AgentStatus = 'LEGACY' | 'RECEIVED' | 'RESOLVING_STORE' | 'NEEDS_STORE_CONFIRMATION' | 'RESOLVING_MEAL' | 'NEEDS_MEAL_CONFIRMATION' | 'RESOLVING_CONFIGURATION' | 'CALCULATING_PRICE' | 'AWAITING_CONFIRMATION' | 'PROFIT_GUARD_BLOCKED' | 'CREATING_ORDER' | 'UNKNOWN_CREATE_RESULT' | 'AWAITING_PAYMENT' | 'PAID' | 'FULFILLED' | 'ERROR'
+export interface McpStatus { connected: boolean; error: string | null; checked_at: string | null; tools: { name: string; description: string }[] }
+export interface AgentOrder {
+  id: number; xianyu_order_no: string; agent_status: AgentStatus; raw_customer_request: string
+  parsed_customer_request: Record<string, unknown> | null; product_snapshot: ProductSnapshot
+  resolved_store: Record<string, unknown> | null; resolved_items: Record<string, unknown> | null; price_quote: Record<string, unknown> | null
+  xianyu_sale_price: number | null; mcd_calculated_price: number | null; expected_profit: number | null
+  mcd_order_id: string | null; mcd_pay_id: string | null; mcd_pay_url: string | null; provider_order_status: string | null
+  provider_raw_status: Record<string, unknown> | null; pickup_code: string | null; agent_trace: { at: string; event: string; message: string }[]
+  creation_attempt_id: string | null; create_order_requested_at: string | null; created_at: string
+}

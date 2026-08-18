@@ -49,6 +49,7 @@ def variant_payload(variant: ProductVariant) -> dict[str, Any]:
         "drink_product_name": variant.drink_product_name, "size_code": variant.size_code, "size_name": variant.size_name,
         "expected_cost": variant.expected_cost, "max_fulfillment_cost": variant.max_fulfillment_cost,
         "is_active": variant.is_active, "provider_metadata": variant.provider_metadata,
+        "match_hints": variant.match_hints,
         "created_at": variant.created_at, "updated_at": variant.updated_at,
     }
 
@@ -329,4 +330,3 @@ def update_customization_option(option_id: int, body: CustomizationOptionUpdate,
     db.commit()
     db.refresh(option)
     return option_payload(option)
-

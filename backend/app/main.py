@@ -1,14 +1,25 @@
 from __future__ import annotations
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin, customer
+from app.api import admin, agent, customer
 from app.core.config import settings
 from app.core.errors import BusinessError
+from app.integrations.mcd_mcp.client import build_mcp_registry
 
-app = FastAPI(title="麦当劳代下单系统 V0.1", version="0.1.0")
+
+@asynccontextmanager
+async def lifespan(app: FastAPI):
+    app.state.mcd_mcp_registry = build_mcp_registry()
+    await app.state.mcd_mcp_registry.refresh_health()
+    yield
+
+
+app = FastAPI(title="McDonald's Order Agent", version="0.2.0", lifespan=lifespan)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[settings.frontend_url], allow_credentials=False,
@@ -28,4 +39,4 @@ def health():
 
 app.include_router(customer.router)
 app.include_router(admin.router)
-
+app.include_router(agent.router)

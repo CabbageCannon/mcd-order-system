@@ -13,7 +13,13 @@ def seed() -> None:
     try:
         product = db.scalar(select(SaleProduct).where(SaleProduct.code == "XY_MCGOLD_A"))
         if product:
-            print("Seed data already exists; no changes made.")
+            variant = db.scalar(select(ProductVariant).where(ProductVariant.variant_code == "MCGOLD_A_CHICKEN_FRIES_COKE_M"))
+            if variant and not variant.match_hints:
+                variant.match_hints = ["麦金卡四件套", "麦辣鸡腿堡", "中薯", "中杯可乐"]
+                db.commit()
+                print("Seed data already exists; Agent match hints added.")
+            else:
+                print("Seed data already exists; no changes made.")
             return
         product = SaleProduct(
             code="XY_MCGOLD_A", name="麦金卡四件套A", description="闲鱼固定套餐，客户只能选择门店和免费定制。",
@@ -26,7 +32,8 @@ def seed() -> None:
             display_name="麦辣鸡腿堡 + 中薯 + 中杯可乐", main_product_code="SPICY_CHICKEN_BURGER",
             main_product_name="麦辣鸡腿堡", side_product_code="FRIES_M", side_product_name="中薯",
             drink_product_code="COKE_M", drink_product_name="中杯可乐", size_code="M", size_name="中杯",
-            expected_cost=1200, max_fulfillment_cost=1200, provider_metadata={"source": "manual-seed"}, is_active=True,
+            expected_cost=1200, max_fulfillment_cost=1200, provider_metadata={"source": "manual-seed"},
+            match_hints=["麦金卡四件套", "麦辣鸡腿堡", "中薯", "中杯可乐"], is_active=True,
         )
         db.add(variant)
         db.flush()
@@ -65,4 +72,3 @@ def seed() -> None:
 
 if __name__ == "__main__":
     seed()
-

@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
 from app.core.errors import BusinessError
-from app.models import BusinessOrder, OrderEvent, OrderStatus, ProductVariant, SaleProduct
+from app.models import AgentStatus, BusinessOrder, OrderEvent, OrderStatus, ProductVariant, SaleProduct
 from app.providers.catalog import CatalogProvider
 from app.providers.restaurant import RestaurantProvider
 
@@ -201,6 +201,11 @@ class OrderService:
         today_orders = [item for item in orders if item.created_at.date() == today]
         fulfilled_today = [item for item in today_orders if item.status == OrderStatus.FULFILLED.value]
         fulfilled_all = [item for item in orders if item.status == OrderStatus.FULFILLED.value]
+        agent_orders = [item for item in orders if item.agent_status != AgentStatus.LEGACY.value]
+        agent_today = [item for item in agent_orders if item.created_at.date() == today]
+        agent_created = [item for item in agent_orders if item.mcd_order_id]
+        agent_paid_or_done = [item for item in agent_orders if item.agent_status in {AgentStatus.PAID.value, AgentStatus.FULFILLED.value}]
+        agent_waiting_payment = [item for item in agent_orders if item.agent_status == AgentStatus.AWAITING_PAYMENT.value]
         return {
             "today_orders": len(today_orders), "today_fulfilled": len(fulfilled_today),
             "pending_customer": sum(item.status == OrderStatus.CREATED.value for item in orders),
@@ -211,4 +216,11 @@ class OrderService:
             "today_cost": sum(item.actual_cost or 0 for item in fulfilled_today),
             "today_profit": sum(item.profit or 0 for item in fulfilled_today),
             "total_profit": sum(item.profit or 0 for item in fulfilled_all),
+            "today_agent_orders": len(agent_today),
+            "mcd_orders_created": len(agent_created),
+            "agent_paid_or_fulfilled": len(agent_paid_or_done),
+            "agent_awaiting_payment": len(agent_waiting_payment),
+            "today_xianyu_sales": sum(item.xianyu_sale_price or 0 for item in agent_today),
+            "today_mcd_cost": sum(item.mcd_calculated_price or 0 for item in agent_today),
+            "today_agent_profit": sum(item.expected_profit or 0 for item in agent_today),
         }

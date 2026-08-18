@@ -1,0 +1,143 @@
+import { CopyOutlined, ExclamationCircleOutlined, LinkOutlined, ReloadOutlined, RobotOutlined } from '@ant-design/icons'
+import { Alert, Button, Card, Col, Descriptions, Form, Input, InputNumber, Modal, Row, Select, Skeleton, Space, Statistic, Tag, Timeline, Typography, message } from 'antd'
+import { useCallback, useEffect, useState } from 'react'
+import { api, errorMessage } from '../api/client'
+import type { AgentOrder, AgentStatus, McpStatus, ProductVariant } from '../types'
+import { money } from '../utils/money'
+
+interface AgentInputValues { xianyu_order_no: string; sale_price_yuan: number; raw_customer_request: string; product_variant_id?: number }
+
+const agentLabel: Record<AgentStatus, string> = {
+  LEGACY: '旧订单', RECEIVED: '已接收', RESOLVING_STORE: '查询门店', NEEDS_STORE_CONFIRMATION: '待确认门店', RESOLVING_MEAL: '查询菜单', NEEDS_MEAL_CONFIRMATION: '待确认套餐', RESOLVING_CONFIGURATION: '校验配置', CALCULATING_PRICE: '计算价格', AWAITING_CONFIRMATION: '待创建确认', PROFIT_GUARD_BLOCKED: '利润保护已阻止', CREATING_ORDER: '正在创建订单', UNKNOWN_CREATE_RESULT: '创建结果未知', AWAITING_PAYMENT: '等待人工支付', PAID: '已支付', FULFILLED: '可取餐', ERROR: '处理失败',
+}
+
+const agentColor: Record<AgentStatus, string> = {
+  LEGACY: 'default', RECEIVED: 'blue', RESOLVING_STORE: 'processing', NEEDS_STORE_CONFIRMATION: 'orange', RESOLVING_MEAL: 'processing', NEEDS_MEAL_CONFIRMATION: 'orange', RESOLVING_CONFIGURATION: 'processing', CALCULATING_PRICE: 'processing', AWAITING_CONFIRMATION: 'blue', PROFIT_GUARD_BLOCKED: 'red', CREATING_ORDER: 'processing', UNKNOWN_CREATE_RESULT: 'red', AWAITING_PAYMENT: 'gold', PAID: 'blue', FULFILLED: 'green', ERROR: 'red',
+}
+
+function candidateId(candidate: Record<string, unknown>): string {
+  for (const key of ['storeId', 'store_id', 'storeCode', 'store_code', 'productCode', 'product_code', 'id', 'code']) {
+    const value = candidate[key]
+    if (typeof value === 'string' || typeof value === 'number') return String(value)
+  }
+  return ''
+}
+
+function candidateName(candidate: Record<string, unknown>): string {
+  for (const key of ['displayName', 'display_name', 'name', 'title']) {
+    const value = candidate[key]
+    if (typeof value === 'string') return value
+  }
+  return candidateId(candidate)
+}
+
+function candidates(source: Record<string, unknown> | null, key: string): Record<string, unknown>[] {
+  const value = source?.[key]
+  return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null) : []
+}
+
+export function AgentWorkbench() {
+  const [form] = Form.useForm<AgentInputValues>()
+  const [mcp, setMcp] = useState<McpStatus | null>(null)
+  const [variants, setVariants] = useState<ProductVariant[]>([])
+  const [orders, setOrders] = useState<AgentOrder[]>([])
+  const [active, setActive] = useState<AgentOrder | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [working, setWorking] = useState(false)
+  const [polling, setPolling] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    try {
+      const [mcpResponse, variantsResponse, ordersResponse] = await Promise.all([
+        api.get<McpStatus>('/api/admin/mcp/status'), api.get<ProductVariant[]>('/api/admin/variants'), api.get<AgentOrder[]>('/api/admin/agent/orders'),
+      ])
+      setMcp(mcpResponse.data); setVariants(variantsResponse.data); setOrders(ordersResponse.data)
+      setActive((current) => current ?? ordersResponse.data[0] ?? null)
+      setError(null)
+    } catch (cause) { setError(errorMessage(cause)) } finally { setLoading(false) }
+  }, [])
+
+  useEffect(() => { void load() }, [load])
+
+  const updateActive = (order: AgentOrder) => {
+    setActive(order)
+    setOrders((current) => [order, ...current.filter((item) => item.id !== order.id)])
+  }
+
+  const create = async (values: AgentInputValues) => {
+    setWorking(true)
+    try {
+      const response = await api.post<AgentOrder>('/api/admin/agent/orders', { xianyu_order_no: values.xianyu_order_no, xianyu_sale_price: Math.round(values.sale_price_yuan * 100), raw_customer_request: values.raw_customer_request, product_variant_id: values.product_variant_id })
+      updateActive(response.data); form.resetFields(); message.success('Agent 已完成本轮处理。')
+    } catch (cause) { setError(errorMessage(cause)) } finally { setWorking(false) }
+  }
+
+  const action = async (path: string, body?: Record<string, unknown>) => {
+    if (!active) return
+    setWorking(true)
+    try { updateActive((await api.post<AgentOrder>(`/api/admin/agent/orders/${active.id}/${path}`, body)).data); setError(null) } catch (cause) { setError(errorMessage(cause)) } finally { setWorking(false) }
+  }
+
+  useEffect(() => {
+    if (!polling || !active || active.agent_status !== 'AWAITING_PAYMENT') return
+    let stopped = false
+    let attempts = 0
+    const timer = window.setInterval(async () => {
+      attempts += 1
+      if (attempts > 10) { window.clearInterval(timer); setPolling(false); return }
+      try {
+        const response = await api.post<AgentOrder>(`/api/admin/agent/orders/${active.id}/query`)
+        if (stopped) return
+        updateActive(response.data)
+        if (response.data.agent_status !== 'AWAITING_PAYMENT') setPolling(false)
+      } catch (cause) {
+        if (!stopped) { setError(errorMessage(cause)); setPolling(false) }
+      }
+    }, 3000)
+    return () => { stopped = true; window.clearInterval(timer) }
+  }, [polling, active?.id, active?.agent_status])
+
+  const openCreateConfirm = () => Modal.confirm({
+    title: '确认创建麦当劳订单',
+    icon: <ExclamationCircleOutlined />, content: '系统将调用官方 MCP 创建真实的未支付订单。不会执行支付操作；支付必须由你本人在麦当劳页面完成。',
+    okText: '确认创建未支付订单', cancelText: '返回检查', onOk: () => action('create', { confirm_create_order: true }),
+  })
+  const openProfitOverride = () => Modal.confirm({ title: '覆盖利润保护', content: '当前订单低于最小利润阈值。继续后仍需再次确认创建订单。', okText: '强制继续', cancelText: '取消', onOk: () => action('override-profit-guard', { confirm_profit_guard_override: true }) })
+  const copyPickup = async () => { if (active?.pickup_code) { await navigator.clipboard.writeText(active.pickup_code); message.success('取餐号已复制') } }
+
+  const storeCandidates = candidates(active?.resolved_store || null, 'candidates')
+  const mealCandidates = candidates(active?.resolved_items || null, 'meal_candidates')
+  const profitNegative = (active?.expected_profit || 0) < 0
+
+  return <Space direction="vertical" size="large" className="full-width">
+    {error && <Alert type="error" showIcon closable message={error} onClose={() => setError(null)} />}
+    <Card title={<Space><RobotOutlined />McDonald's MCP</Space>} extra={<Button icon={<ReloadOutlined />} loading={loading} onClick={() => void load()}>刷新状态</Button>}>
+      {loading && !mcp ? <Skeleton active paragraph={{ rows: 1 }} /> : <Space direction="vertical"><Typography.Text><Tag color={mcp?.connected ? 'green' : 'red'}>{mcp?.connected ? 'Connected' : 'Disconnected'}</Tag>{mcp?.connected ? `已发现 ${mcp.tools.length} 个 MCP Tool` : mcp?.error || '未配置 MCP 连接'}</Typography.Text>{mcp?.connected && <Typography.Text type="secondary" className="tool-list">{mcp.tools.map((tool) => tool.name).join(' · ')}</Typography.Text>}</Space>}
+    </Card>
+    <Row gutter={[16, 16]}>
+      <Col xs={24} lg={10}><Card title="订单输入"><Typography.Paragraph type="secondary">只输入闲鱼订单和客户需求。套餐、配置、价格和 ProductCode 都必须由 MCP 当前数据确认。</Typography.Paragraph><Form<AgentInputValues> form={form} layout="vertical" onFinish={create} initialValues={{ raw_customer_request: '广州五山店\n麦金卡四件套\n麦辣鸡腿堡\n中薯\n中杯可乐\n可乐少冰\n店内取餐' }}>
+        <Form.Item name="xianyu_order_no" label="闲鱼订单号" rules={[{ required: true, message: '请输入闲鱼订单号' }]}><Input placeholder="XY202608180001" /></Form.Item>
+        <Form.Item name="sale_price_yuan" label="闲鱼售价（元）" rules={[{ required: true, message: '请输入闲鱼售价' }]}><InputNumber min={0} precision={2} className="full-width" placeholder="13.00" /></Form.Item>
+        <Form.Item name="product_variant_id" label="闲鱼 SKU（可选，能消除本地匹配歧义）"><Select allowClear placeholder="让 Agent 根据 match hints 匹配" options={variants.filter((item) => item.is_active).map((item) => ({ value: item.id, label: `${item.variant_code} · ${item.display_name}` }))} /></Form.Item>
+        <Form.Item name="raw_customer_request" label="客户需求" rules={[{ required: true, message: '请输入客户需求' }]}><Input.TextArea rows={10} /></Form.Item>
+        <Button type="primary" htmlType="submit" icon={<RobotOutlined />} loading={working} disabled={!mcp?.connected} block>让 Agent 处理</Button>
+      </Form></Card></Col>
+      <Col xs={24} lg={14}><Card title="Agent 执行结果" extra={<Space>{active && <Tag color={agentColor[active.agent_status]}>{agentLabel[active.agent_status]}</Tag>}<Select aria-label="选择 Agent 订单" value={active?.id} className="agent-order-select" placeholder="最近订单" onChange={(orderId: number) => setActive(orders.find((item) => item.id === orderId) || null)} options={orders.map((order) => ({ value: order.id, label: `${order.xianyu_order_no} · ${agentLabel[order.agent_status]}` }))} /></Space>}>
+        {loading && !active ? <Skeleton active paragraph={{ rows: 8 }} /> : !active ? <Alert type="info" showIcon message="输入订单后，Agent 会在这里展示每一步真实 MCP 执行结果。" /> : <Space direction="vertical" size="middle" className="full-width">
+          <Descriptions column={{ xs: 1, sm: 2 }} size="small"><Descriptions.Item label="闲鱼订单">{active.xianyu_order_no}</Descriptions.Item><Descriptions.Item label="匹配 SKU">{active.product_snapshot.display_name}</Descriptions.Item><Descriptions.Item label="门店">{candidateName((active.resolved_store?.selected as Record<string, unknown>) || {}) || '待确认'}</Descriptions.Item><Descriptions.Item label="套餐">{candidateName((active.resolved_items?.selected_meal as Record<string, unknown>) || {}) || '待确认'}</Descriptions.Item></Descriptions>
+          {active.agent_status === 'NEEDS_STORE_CONFIRMATION' && <Card size="small" title="请选择门店"><Space wrap>{storeCandidates.map((item) => <Button key={candidateId(item)} loading={working} onClick={() => void action('select-store', { candidate_id: candidateId(item) })}>{candidateName(item)}</Button>)}</Space></Card>}
+          {active.agent_status === 'NEEDS_MEAL_CONFIRMATION' && <Card size="small" title="请选择套餐"><Space wrap>{mealCandidates.map((item) => <Button key={candidateId(item)} loading={working} onClick={() => void action('select-meal', { candidate_id: candidateId(item) })}>{candidateName(item)}</Button>)}</Space></Card>}
+          {(active.mcd_calculated_price !== null || active.expected_profit !== null) && <Row gutter={[12, 12]}><Col xs={24} sm={8}><Card size="small"><Statistic title="闲鱼售价" value={money(active.xianyu_sale_price)} /></Card></Col><Col xs={24} sm={8}><Card size="small"><Statistic title="麦当劳成本" value={money(active.mcd_calculated_price)} /></Card></Col><Col xs={24} sm={8}><Card size="small"><Statistic title="预计利润" value={money(active.expected_profit)} valueStyle={{ color: profitNegative ? '#cf1322' : '#389e0d' }} /></Card></Col></Row>}
+          {active.agent_status === 'PROFIT_GUARD_BLOCKED' && <Alert type="error" showIcon message="利润保护触发，系统已阻止创建订单。" action={<Button danger size="small" loading={working} onClick={openProfitOverride}>强制继续</Button>} />}
+          {active.agent_status === 'AWAITING_CONFIRMATION' && <Alert type="success" showIcon message="ORDER PREVIEW 已准备完成。请核对门店、套餐、个性化和价格后创建。" action={<Button type="primary" size="small" loading={working} onClick={openCreateConfirm}>确认创建订单</Button>} />}
+          {active.agent_status === 'AWAITING_PAYMENT' && <Alert type="warning" showIcon message="麦当劳订单已创建，等待你本人支付。系统不会支付。" description={<Space wrap><Typography.Text>Order ID：{active.mcd_order_id}</Typography.Text>{active.mcd_pay_url && <Button type="primary" icon={<LinkOutlined />} href={active.mcd_pay_url} target="_blank" rel="noreferrer">打开麦当劳支付页面</Button>}<Button loading={working} onClick={() => { void action('query'); setPolling(true) }}>{polling ? '支付状态轮询中（最多 30 秒）' : '我已完成支付，查询订单'}</Button><Button disabled={!polling} onClick={() => setPolling(false)}>停止轮询</Button></Space>} />}
+          {(active.agent_status === 'PAID' || active.agent_status === 'FULFILLED') && <Alert type="success" showIcon message={`官方订单状态：${active.provider_order_status || '已更新'}`} description={active.pickup_code ? <Space><Typography.Text strong>取餐号：<span className="tabular-number">{active.pickup_code}</span></Typography.Text><Button icon={<CopyOutlined />} onClick={() => void copyPickup()}>复制给闲鱼客户</Button><Button loading={working} onClick={() => void action('query')}>手动刷新</Button></Space> : <Button loading={working} onClick={() => void action('query')}>手动刷新</Button>} />}
+          {active.agent_status === 'UNKNOWN_CREATE_RESULT' && <Alert type="error" showIcon message="create-order 结果未知，系统没有重试。请使用麦当劳官方账号或历史订单人工核对。" />}
+          <Card size="small" title="Tool Execution"><Timeline items={active.agent_trace.map((item) => ({ color: item.event.includes('ERROR') || item.event.includes('BLOCKED') ? 'red' : item.event.includes('READY') || item.event.includes('RESOLVED') ? 'green' : 'blue', children: <><Typography.Text strong>{item.event}</Typography.Text><br /><Typography.Text>{item.message}</Typography.Text><br /><Typography.Text type="secondary">{new Date(item.at).toLocaleString()}</Typography.Text></> }))} /></Card>
+        </Space>}
+      </Card></Col>
+    </Row>
+  </Space>
+}

@@ -24,6 +24,25 @@ class OrderStatus(StrEnum):
     REFUNDED = "REFUNDED"
 
 
+class AgentStatus(StrEnum):
+    LEGACY = "LEGACY"
+    RECEIVED = "RECEIVED"
+    RESOLVING_STORE = "RESOLVING_STORE"
+    NEEDS_STORE_CONFIRMATION = "NEEDS_STORE_CONFIRMATION"
+    RESOLVING_MEAL = "RESOLVING_MEAL"
+    NEEDS_MEAL_CONFIRMATION = "NEEDS_MEAL_CONFIRMATION"
+    RESOLVING_CONFIGURATION = "RESOLVING_CONFIGURATION"
+    CALCULATING_PRICE = "CALCULATING_PRICE"
+    AWAITING_CONFIRMATION = "AWAITING_CONFIRMATION"
+    PROFIT_GUARD_BLOCKED = "PROFIT_GUARD_BLOCKED"
+    CREATING_ORDER = "CREATING_ORDER"
+    UNKNOWN_CREATE_RESULT = "UNKNOWN_CREATE_RESULT"
+    AWAITING_PAYMENT = "AWAITING_PAYMENT"
+    PAID = "PAID"
+    FULFILLED = "FULFILLED"
+    ERROR = "ERROR"
+
+
 class SaleProduct(Base):
     __tablename__ = "sale_products"
 
@@ -60,6 +79,7 @@ class ProductVariant(Base):
     max_fulfillment_cost: Mapped[int] = mapped_column(Integer)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     provider_metadata: Mapped[dict[str, Any]] = mapped_column(JSON, default=dict)
+    match_hints: Mapped[list[str]] = mapped_column(JSON, default=list)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     sale_product: Mapped[SaleProduct] = relationship(back_populates="variants")
@@ -150,6 +170,23 @@ class BusinessOrder(Base):
     processing_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     fulfilled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     cancelled_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    raw_customer_request: Mapped[str] = mapped_column(Text, default="")
+    parsed_customer_request: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    resolved_store: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    resolved_items: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    price_quote: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    xianyu_sale_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mcd_calculated_price: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    expected_profit: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    mcd_order_id: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
+    mcd_pay_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    mcd_pay_url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    provider_order_status: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    provider_raw_status: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    agent_status: Mapped[str] = mapped_column(String(64), default=AgentStatus.LEGACY.value, index=True)
+    agent_trace: Mapped[list[dict[str, Any]]] = mapped_column(JSON, default=list)
+    create_order_requested_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    creation_attempt_id: Mapped[str | None] = mapped_column(String(128), nullable=True, unique=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     events: Mapped[list[OrderEvent]] = relationship(back_populates="order", cascade="all, delete-orphan")
@@ -169,4 +206,3 @@ class OrderEvent(Base):
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     order: Mapped[BusinessOrder] = relationship(back_populates="events")
-

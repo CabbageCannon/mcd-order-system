@@ -51,6 +51,7 @@ class VariantCreate(StrictModel):
     max_fulfillment_cost: int = Field(ge=0)
     is_active: bool = True
     provider_metadata: dict[str, Any] = Field(default_factory=dict)
+    match_hints: list[str] = Field(default_factory=list)
 
 
 class VariantUpdate(StrictModel):
@@ -67,6 +68,26 @@ class VariantUpdate(StrictModel):
     max_fulfillment_cost: int | None = Field(default=None, ge=0)
     is_active: bool | None = None
     provider_metadata: dict[str, Any] | None = None
+    match_hints: list[str] | None = None
+
+
+class AgentOrderCreate(StrictModel):
+    xianyu_order_no: str = Field(min_length=1, max_length=128)
+    xianyu_sale_price: int = Field(ge=0)
+    raw_customer_request: str = Field(min_length=3, max_length=5000)
+    product_variant_id: int | None = Field(default=None, gt=0)
+
+
+class AgentCandidateSelection(StrictModel):
+    candidate_id: str = Field(min_length=1, max_length=256)
+
+
+class ProfitGuardOverride(StrictModel):
+    confirm_profit_guard_override: bool = False
+
+
+class AgentCreateConfirmation(StrictModel):
+    confirm_create_order: bool = False
 
 
 class AdminOrderCreate(StrictModel):
@@ -167,4 +188,3 @@ class CustomizationOptionUpdate(StrictModel):
     name: str | None = Field(default=None, min_length=1, max_length=128)
     price_delta: int | None = Field(default=None, ge=0)
     is_active: bool | None = None
-
