@@ -1,8 +1,9 @@
-"""Structural MCP response parsing and unit-safe provider normalizers.
+"""Structural MCP response parsing and request DTO normalizers.
 
-These helpers deliberately reject unknown price units and do not search a
-stringified provider response. All IDs and payload fragments returned here are
-copied from MCP response objects.
+All provider codes in this module come from MCP responses.  In particular,
+the request DTO does not reuse response-only labels such as ``roundCode`` or
+``productName``: it follows the nested ``calculate-price``/``create-order``
+schema discovered from the official MCP.
 """
 
 from __future__ import annotations
@@ -38,12 +39,33 @@ def string_value(record: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
-def record_name(record: dict[str, Any]) -> str | None:
-    return string_value(record, "displayName", "display_name", "name", "title", "productName", "product_name", "itemName", "item_name")
+def provider_record_name(record: dict[str, Any]) -> str | None:
+    """Read a provider display name without falling back to an opaque code."""
+    return string_value(
+        record,
+        "storeName", "store_name", "displayName", "display_name", "name", "title",
+        "productName", "product_name", "itemName", "item_name",
+    )
 
 
-def record_code(record: dict[str, Any]) -> str | None:
+def provider_store_code(record: dict[str, Any]) -> str | None:
+    return string_value(record, "storeCode", "store_code", "storeId", "store_id", "restaurantId")
+
+
+def provider_product_code(record: dict[str, Any]) -> str | None:
     return string_value(record, "productCode", "product_code", "comboCode", "combo_code", "itemCode", "item_code", "code", "skuCode", "sku_code")
+
+
+def provider_record_code(record: dict[str, Any]) -> str | None:
+    return provider_store_code(record) or provider_product_code(record) or string_value(record, "id")
+
+
+def provider_address(record: dict[str, Any]) -> str | None:
+    return string_value(record, "address", "storeAddress", "store_address")
+
+
+def provider_distance(record: dict[str, Any]) -> str | None:
+    return string_value(record, "distance", "distanceText", "distance_text")
 
 
 def records_in_named_collections(payload: dict[str, Any], names: set[str]) -> list[dict[str, Any]]:
@@ -51,17 +73,63 @@ def records_in_named_collections(payload: dict[str, Any], names: set[str]) -> li
     result: list[dict[str, Any]] = []
     for record in walk_records(payload):
         for key, value in record.items():
-            if key.lower().replace("_", "") not in normalized_names:
-                continue
-            if isinstance(value, list):
+            if key.lower().replace("_", "") in normalized_names and isinstance(value, list):
                 result.extend(item for item in value if isinstance(item, dict))
     return result
+
+
+class CandidateSelectionError(ValueError):
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+def select_provider_candidate(
+    candidates: list[dict[str, Any]],
+    *,
+    code_getter: callable,
+    specified_code: str | None = None,
+    selection_text: str | None = None,
+) -> dict[str, Any]:
+    """Select only a candidate returned in this response; never trust an ID alone."""
+    if not candidates:
+        raise CandidateSelectionError("NO_CANDIDATES", "no candidates found")
+    if specified_code:
+        selected = [item for item in candidates if code_getter(item) == specified_code]
+        if len(selected) == 1:
+            return selected[0]
+        raise CandidateSelectionError("SPECIFIED_CODE_NOT_FOUND", "specified code is not present in the current MCP candidates")
+    if len(candidates) == 1:
+        return candidates[0]
+    if selection_text is None:
+        raise CandidateSelectionError("MANUAL_SELECTION_REQUIRED", "manual selection required")
+    try:
+        index = int(selection_text)
+    except (TypeError, ValueError) as error:
+        raise CandidateSelectionError("INVALID_SELECTION", "selection must be a number") from error
+    if not 1 <= index <= len(candidates):
+        raise CandidateSelectionError("INVALID_SELECTION", "selection is outside the displayed candidate range")
+    return candidates[index - 1]
+
+
+def _is_default(record: dict[str, Any]) -> bool:
+    return record.get("isDefault") in (True, 1, "1") or record.get("is_default") in (True, 1, "1")
+
+
+def _positive_quantity(record: dict[str, Any], *keys: str) -> int | None:
+    for key in keys:
+        value = record.get(key)
+        if isinstance(value, int) and value >= 0:
+            return value
+    return None
 
 
 @dataclass(frozen=True)
 class ResolvedComboItem:
     code: str
     name: str
+    quantity: int
     role: str | None
     source: dict[str, Any]
 
@@ -70,15 +138,14 @@ class ResolvedComboItem:
 class ResolvedModification:
     code: str
     name: str
-    key: str | None
-    quantity: int | None
+    key: str
+    quantity: int
     source: dict[str, Any]
 
 
 @dataclass(frozen=True)
 class ResolvedRound:
-    code: str | None
-    name: str | None
+    round: str
     items: list[ResolvedComboItem]
 
 
@@ -89,98 +156,180 @@ class ResolvedMeal:
     modifications: list[ResolvedModification]
 
     def mcp_ready_items(self) -> list[dict[str, Any]]:
-        """Freeze only MCP-provided selections for price/create parity."""
-        return [{
-            "productCode": self.product_code,
-            "roundList": [
-                {
-                    "roundCode": round_item.code,
-                    "roundName": round_item.name,
-                    "comboItemList": [
-                        {"productCode": item.code, "productName": item.name, "role": item.role}
-                        for item in round_item.items
-                    ],
-                }
-                for round_item in self.rounds
-            ],
-            "customizations": [
-                {"code": item.code, "name": item.name, "key": item.key, "quantity": item.quantity}
-                for item in self.modifications
-            ],
-        }]
+        """Return the official calculate-price/create-order request shape."""
+        item: dict[str, Any] = {"productCode": self.product_code, "quantity": 1}
+        if self.modifications:
+            item["modification"] = {"values": [
+                {"code": value.code, "key": value.key, "quantity": value.quantity}
+                for value in self.modifications
+            ]}
+        if self.rounds:
+            item["roundList"] = [{
+                "round": round_item.round,
+                "comboItemList": [
+                    {"code": combo.code, "quantity": combo.quantity}
+                    for combo in round_item.items
+                ],
+            } for round_item in self.rounds]
+        return [item]
 
 
 def _item_records(detail: dict[str, Any]) -> list[dict[str, Any]]:
-    collections = records_in_named_collections(detail, {"roundList", "rounds", "comboItemList", "comboItems", "items", "itemList", "components"})
-    return [record for record in collections if record_name(record) and record_code(record)]
+    collections = records_in_named_collections(
+        detail, {"roundList", "rounds", "comboItemList", "comboItems", "items", "itemList", "components"},
+    )
+    return [record for record in collections if provider_record_name(record) and provider_product_code(record)]
 
 
-def _rounds(detail: dict[str, Any], selected_components: list[ResolvedComboItem]) -> list[ResolvedRound]:
-    rounds = records_in_named_collections(detail, {"roundList", "rounds"})
+def _matching_component(record: dict[str, Any], requested: str) -> bool:
+    desired = normalized_text(requested)
+    return desired == normalized_text(provider_record_name(record) or "")
+
+
+def _resolved_components(detail: dict[str, Any], intent: dict[str, Any]) -> list[ResolvedComboItem]:
+    records = _item_records(detail)
+    requested_by_role = {field: str(intent.get(field) or "") for field in ("main", "side", "drink")}
+    selected: list[dict[str, Any]] = []
+    for field, requested in requested_by_role.items():
+        if not requested:
+            continue
+        matches = [record for record in records if _matching_component(record, requested)]
+        if len(matches) != 1:
+            raise BusinessError("ORIGINAL_CONFIGURATION_UNAVAILABLE", f"当前门店套餐未找到客户要求的「{requested}」，系统不会自动替换。", 409)
+        selected.append(matches[0])
+    selected_codes = {provider_product_code(record) for record in selected}
+    for record in records:
+        role = string_value(record, "role", "itemRole", "item_role")
+        if _is_default(record) and (not role or not requested_by_role.get(role)) and provider_product_code(record) not in selected_codes:
+            selected.append(record)
+            selected_codes.add(provider_product_code(record))
+    if records and not selected:
+        raise BusinessError("MCP_SCHEMA_CHANGED", "query-meal-detail 返回了套餐选项，但未提供 isDefault=1 的默认选择。", 502)
+    resolved: list[ResolvedComboItem] = []
+    for record in selected:
+        code = provider_product_code(record)
+        name = provider_record_name(record)
+        if not code or not name:
+            continue
+        quantity = _positive_quantity(record, "quantity")
+        if quantity is None or quantity < 1:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "query-meal-detail 默认套餐项未返回 quantity>=1。", 502)
+        resolved.append(ResolvedComboItem(code, name, quantity, string_value(record, "role", "itemRole", "item_role"), record))
+    return resolved
+
+
+def _rounds(detail: dict[str, Any], components: list[ResolvedComboItem]) -> list[ResolvedRound]:
+    selected_codes = {item.code for item in components}
     resolved: list[ResolvedRound] = []
-    for round_record in rounds:
+    for round_record in records_in_named_collections(detail, {"roundList", "rounds"}):
+        round_value = string_value(round_record, "round")
         children = [
-            ResolvedComboItem(code=code, name=name, role=string_value(record, "role", "itemRole", "item_role"), source=record)
-            for record in records_in_named_collections(round_record, {"comboItemList", "comboItems", "items", "itemList"})
-            if (code := record_code(record)) and (name := record_name(record))
+            item for item in records_in_named_collections(round_record, {"comboItemList", "comboItems", "items", "itemList"})
+            if provider_product_code(item) in selected_codes
         ]
-        children = [item for item in children if item.code in {component.code for component in selected_components}]
-        if children:
-            resolved.append(ResolvedRound(code=record_code(round_record), name=record_name(round_record), items=children))
-    return resolved or [ResolvedRound(code=None, name=None, items=selected_components)]
+        if not children:
+            continue
+        if not round_value:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "query-meal-detail roundList 未返回可用于请求的 round。", 502)
+        resolved.append(ResolvedRound(
+            round=round_value,
+            items=[item for item in components if item.code in {provider_product_code(child) for child in children}],
+        ))
+    return resolved
 
 
 def _modification_records(detail: dict[str, Any]) -> list[dict[str, Any]]:
     collections = records_in_named_collections(detail, {"customizations", "modifications", "modificationList", "optionList", "options"})
-    return [record for record in collections if record_name(record)]
+    return [record for record in collections if provider_record_name(record)]
+
+
+def _matches_modification_request(record: dict[str, Any], requested: str) -> bool:
+    desired = normalized_text(requested)
+    option_name = normalized_text(provider_record_name(record) or "")
+    target_name = normalized_text(string_value(record, "target", "targetName", "productName", "product_name") or "")
+    requested_target = desired.replace(option_name, "") if option_name else ""
+    return (
+        desired == option_name
+        or desired in normalized_text(f"{option_name}{target_name}")
+        or (bool(option_name) and option_name in desired and bool(requested_target) and requested_target in target_name)
+    )
+
+
+def _modification_values(detail: dict[str, Any], intent: dict[str, Any]) -> list[ResolvedModification]:
+    records = _modification_records(detail)
+    selected_records = [record for record in records if _is_default(record)]
+    for requested in intent.get("customizations", []):
+        matches = [record for record in records if _matches_modification_request(record, str(requested))]
+        if len(matches) != 1:
+            raise BusinessError("CONFIGURATION_INVALID", f"当前商品没有找到唯一且合法的「{requested}」配置。", 409)
+        if matches[0] not in selected_records:
+            selected_records.append(matches[0])
+
+    resolved: list[ResolvedModification] = []
+    for record in selected_records:
+        code = string_value(record, "code", "modificationCode", "modification_code")
+        selected_key = string_value(record, "selectedKey", "selected_key")
+        selected_quantity = _positive_quantity(record, "selectedQuantity", "selected_quantity", "quantity")
+        if not code or not selected_key or selected_quantity is None:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "query-meal-detail modification 缺少 code、selectedKey 或 selectedQuantity。", 502)
+        name = provider_record_name(record) or code
+        resolved.append(ResolvedModification(code, name, selected_key, selected_quantity, record))
+        unselected_key = string_value(record, "unselectedKey", "unselected_key")
+        if unselected_key:
+            unselected_quantity = _positive_quantity(record, "unselectedQuantity", "unselected_quantity")
+            if unselected_quantity is None:
+                raise BusinessError("MCP_SCHEMA_CHANGED", "query-meal-detail modification 的 unselectedKey 未提供 unselectedQuantity。", 502)
+            resolved.append(ResolvedModification(code, name, unselected_key, unselected_quantity, record))
+    return resolved
 
 
 def resolve_meal(detail: dict[str, Any], *, product_code: str, intent: dict[str, Any]) -> ResolvedMeal:
-    """Map textual component intent against structured MCP meal detail only."""
-    component_records = _item_records(detail)
-    selected_components: list[ResolvedComboItem] = []
-    for field in ("main", "side", "drink"):
-        requested = str(intent.get(field) or "")
-        if not requested:
-            continue
-        desired = normalized_text(requested)
-        matches = [record for record in component_records if normalized_text(record_name(record) or "") == desired]
-        if len(matches) != 1:
-            raise BusinessError("ORIGINAL_CONFIGURATION_UNAVAILABLE", f"当前门店套餐未找到客户要求的「{requested}」，系统不会自动替换。", 409)
-        match = matches[0]
-        selected_components.append(ResolvedComboItem(
-            code=record_code(match) or "", name=record_name(match) or "", role=string_value(match, "role", "itemRole", "item_role"), source=match,
-        ))
+    """Resolve default/detail facts into the MCP request DTO, never response labels."""
+    components = _resolved_components(detail, intent)
+    return ResolvedMeal(product_code, _rounds(detail, components), _modification_values(detail, intent))
 
-    modifications: list[ResolvedModification] = []
-    provider_modifications = _modification_records(detail)
-    for requested in intent.get("customizations", []):
-        desired = normalized_text(str(requested))
-        matches: list[dict[str, Any]] = []
-        for record in provider_modifications:
-            option_name = normalized_text(record_name(record) or "")
-            target_name = normalized_text(string_value(record, "target", "targetName", "productName", "product_name") or "")
-            labels = [record_name(record) or "", string_value(record, "target", "targetName", "productName", "product_name") or ""]
-            joined = normalized_text("".join(labels))
-            requested_target = desired.replace(option_name, "") if option_name else ""
-            if (
-                desired == option_name
-                or desired in joined
-                or (bool(option_name) and option_name in desired and bool(requested_target) and requested_target in target_name)
-            ):
-                matches.append(record)
-        if len(matches) != 1:
-            raise BusinessError("CONFIGURATION_INVALID", f"当前商品没有找到唯一且合法的「{requested}」配置。", 409)
-        match = matches[0]
-        code = string_value(match, "code", "modificationCode", "modification_code", "selectedKey", "selected_key", "key")
-        if not code:
-            raise BusinessError("MCP_SCHEMA_CHANGED", "MCP customization 未返回可用于请求的 code/key。", 502)
-        quantity = match.get("quantity")
-        modifications.append(ResolvedModification(
-            code=code, name=record_name(match) or str(requested), key=string_value(match, "key", "selectedKey", "selected_key"),
-            quantity=quantity if isinstance(quantity, int) else None, source=match,
-        ))
-    return ResolvedMeal(product_code=product_code, rounds=_rounds(detail, selected_components), modifications=modifications)
+
+def _validate_modification(value: Any, *, location: str) -> None:
+    if not isinstance(value, dict) or not isinstance(value.get("values"), list) or not value["values"]:
+        raise ValueError(f"{location}.modification.values must be a non-empty list")
+    for option in value["values"]:
+        if not isinstance(option, dict) or not isinstance(option.get("code"), str) or not isinstance(option.get("key"), str):
+            raise ValueError(f"{location}.modification.values requires provider code and key")
+        if not isinstance(option.get("quantity"), int) or option["quantity"] < 0:
+            raise ValueError(f"{location}.modification.values quantity must be >= 0")
+
+
+def validate_mcp_ready_items(items: Any) -> None:
+    """Reject the old response-shaped payload before it reaches MCP."""
+    if not isinstance(items, list) or not items:
+        raise ValueError("items must be a non-empty list")
+    for index, item in enumerate(items):
+        location = f"items[{index}]"
+        if not isinstance(item, dict) or "customizations" in item:
+            raise ValueError(f"{location} must not contain response-only customizations")
+        if not isinstance(item.get("productCode"), str) or not isinstance(item.get("quantity"), int) or item["quantity"] < 1:
+            raise ValueError(f"{location} requires productCode and quantity >= 1")
+        if "modification" in item:
+            _validate_modification(item["modification"], location=location)
+        if "roundList" not in item:
+            continue
+        if not isinstance(item["roundList"], list) or not item["roundList"]:
+            raise ValueError(f"{location}.roundList must be a non-empty list when present")
+        for round_index, round_item in enumerate(item["roundList"]):
+            round_location = f"{location}.roundList[{round_index}]"
+            if not isinstance(round_item, dict) or not isinstance(round_item.get("round"), str):
+                raise ValueError(f"{round_location} requires the provider round value")
+            combos = round_item.get("comboItemList")
+            if not isinstance(combos, list) or not combos:
+                raise ValueError(f"{round_location}.comboItemList must be a non-empty list")
+            for combo_index, combo in enumerate(combos):
+                combo_location = f"{round_location}.comboItemList[{combo_index}]"
+                if not isinstance(combo, dict) or not isinstance(combo.get("code"), str):
+                    raise ValueError(f"{combo_location} requires provider code")
+                if not isinstance(combo.get("quantity"), int) or combo["quantity"] < 1:
+                    raise ValueError(f"{combo_location} quantity must be >= 1")
+                if "modification" in combo:
+                    _validate_modification(combo["modification"], location=combo_location)
 
 
 def items_snapshot_hash(items: list[dict[str, Any]]) -> str:
@@ -220,7 +369,7 @@ def _discount_type(payload: dict[str, Any]) -> str | None:
 
 
 def normalize_price_quote(payload: dict[str, Any]) -> NormalizedPriceQuote:
-    """Accept only explicitly-cent-denominated provider fields; never infer units."""
+    """Accept only explicitly confirmed cents fields; never infer an amount unit."""
     final_price = _integer(payload, ("totalCents", "total_cents", "payCents", "pay_cents", "finalPriceCents", "final_price_cents"))
     if final_price is None:
         raise BusinessError("MCP_PRICE_SCHEMA_CHANGED", "calculate-price 未返回明确以 cents 表示的最终金额字段。", 502)
@@ -236,30 +385,19 @@ def normalize_price_quote(payload: dict[str, Any]) -> NormalizedPriceQuote:
 
 
 def pickup_take_way_code(payload: dict[str, Any]) -> str:
-    """Select a pickup code returned by ``calculate-price``.
-
-    The agent never invents this provider code. A single returned choice is
-    safe to use; otherwise an explicit pickup-labelled record is required.
-    """
     choices = records_in_named_collections(payload, {"takeWayList", "takewayList", "take_way_list"})
     candidates: list[tuple[str, str]] = []
     for choice in choices:
         code = string_value(choice, "code", "takeWayCode", "take_way_code")
-        if not code:
-            continue
-        label = string_value(choice, "name", "takeWayName", "take_way_name", "label", "description") or ""
-        candidates.append((code, label))
+        if code:
+            candidates.append((code, string_value(choice, "name", "takeWayName", "take_way_name", "label", "description") or ""))
     if len(candidates) == 1:
         return candidates[0][0]
     pickup_terms = ("店内", "自取", "堂食", "到店")
     matched = [code for code, label in candidates if any(term in label for term in pickup_terms)]
     if len(matched) == 1:
         return matched[0]
-    raise BusinessError(
-        "MCP_SCHEMA_CHANGED",
-        "calculate-price 未返回可唯一确认的到店自取 takeWayList[].code。",
-        502,
-    )
+    raise BusinessError("MCP_SCHEMA_CHANGED", "calculate-price 未返回可唯一确认的到店自取 takeWayList[].code。", 502)
 
 
 def normalized_discount_type(value: str | None) -> str:
@@ -276,5 +414,4 @@ def normalized_discount_type(value: str | None) -> str:
 
 
 def selected_with_order(payload: dict[str, Any]) -> bool:
-    """Return true only when MCP explicitly marks a with-order selection active."""
     return any(record.get("withOrder") is True or record.get("with_order") is True for record in walk_records(payload))

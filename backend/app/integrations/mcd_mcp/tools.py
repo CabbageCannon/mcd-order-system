@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import Any
 
 from app.integrations.mcd_mcp.errors import McpToolMissingError, McpToolSchemaChangedError
+from app.integrations.mcd_mcp.normalizers import validate_mcp_ready_items
 from app.integrations.mcd_mcp.schemas import McdOrderContext, McpClientProtocol, McpToolDefinition
 
 
@@ -139,12 +140,14 @@ class McpToolAdapter:
         ])
 
     def build_calculate_price_arguments(self, tool: McpToolDefinition, context: McdOrderContext) -> dict[str, Any]:
+        self._validate_items(context.resolved_mcd_items)
         return self._build(tool, [
             *self._pickup_store_values(context),
             (("items", "orderItems", "order_items", "productList", "product_list"), context.resolved_mcd_items),
         ])
 
     def build_create_order_arguments(self, tool: McpToolDefinition, context: McdOrderContext) -> dict[str, Any]:
+        self._validate_items(context.resolved_mcd_items)
         return self._build(tool, [
             *self._pickup_store_values(context),
             (("takeWayCode", "take_way_code", "takeawayType", "takeaway_type"), context.take_way_code),
@@ -172,6 +175,13 @@ class McpToolAdapter:
             (("orderType", "order_type", "fulfillmentType", "fulfillment_type"), PICKUP_ORDER_TYPE),
             (("beType", "be_type"), PICKUP_BE_TYPE),
         ]
+
+    @staticmethod
+    def _validate_items(items: list[dict[str, Any]] | None) -> None:
+        try:
+            validate_mcp_ready_items(items)
+        except ValueError as error:
+            raise McpToolSchemaChangedError(f"MCP-ready items are invalid: {error}.") from error
 
     async def call(self, capability: str, context: McdOrderContext) -> dict[str, Any]:
         tool = await self.resolve_tool(capability)

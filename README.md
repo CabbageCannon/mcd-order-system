@@ -140,17 +140,17 @@ npm run dev
 
 `backend/app/integrations/mcd_mcp/client.py` 通过带 `Authorization: Bearer` 的 Streamable HTTP JSON-RPC 访问 `MCD_MCP_URL`。应用启动和管理员状态页都会执行 `tools/list` 健康检查；连接或 Token 异常只会显示为 Disconnected，不会令 FastAPI 崩溃。
 
-`McpToolAdapter` 不把服务端 Tool 名称当成事实。它从 `tools/list` 的名称、描述和 input schema 动态解析下列能力：
+`McpToolAdapter` 使用当前官方普通到店自取 Tool 的精确映射，并从实时 `tools/list` 读取每个 Tool 的 input schema 校验字段：
 
-- 查询门店
-- 查询门店当前菜单
-- 查询套餐详情
-- calculate-price
-- create-order
-- query-order
-- order-list / history（仅用于 `UNKNOWN_CREATE_RESULT` 后的人工核对）
+- `query-nearby-stores`
+- `query-meals`
+- `query-meal-detail`
+- `calculate-price`
+- `create-order`
+- `query-order`
+- `order-list`（仅用于 `UNKNOWN_CREATE_RESULT` 后的人工核对）
 
-每种能力各自使用 `McdOrderContext` 和专属 Builder：门店查询只取城市/关键字，菜单读取复用 MCP 返回的 `storeCode` / `beCode`，详情复用菜单 `productCode`，报价与创建复用同一份冻结 `resolved_mcd_items`。找不到工具、多个工具歧义或 required 参数无法由 MCP 上下文、Schema default 或单值 enum 提供时会返回 `MCP_TOOL_MISSING` / `MCP_TOOL_SCHEMA_CHANGED`，不会伪造请求参数。真实 MCP 返回的 schema 永远优先于本项目的预期。
+普通到店自取固定为 `beType=1`、`orderType=1`；门店查询使用 `searchType=2`，下游不传 `beCode`。每种能力都使用 `McdOrderContext` 和专属 Builder：详情的 `productCode` 只能来自菜单，报价与创建复用同一份冻结 `resolved_mcd_items`。找不到精确 Tool 时返回 `EXPECTED_MCP_TOOL_MISSING`，required/conditional 参数或嵌套 DTO 不兼容时返回 `MCP_TOOL_SCHEMA_CHANGED`，不会猜测其他 Tool 或伪造请求参数。
 
 如果配置 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL`，会使用 OpenAI-compatible LLM 仅解析 `store_query`、`meal_query`、主食/小食/饮料、定制意图和取餐方式。没有 LLM 配置时使用受限的规则解析器。无论哪种解析器，含有 ProductCode、门店 ID 或价格字段的 LLM 输出都会被拒绝。
 
@@ -221,7 +221,7 @@ npm run build
 ALLOW_LIVE_ORDER_CREATION=false
 ```
 
-`backend/scripts/inspect_mcd_mcp_tools.py` 仅执行 `initialize → notifications/initialized → tools/list`，打印每个 Tool 的 required/property/type/description/enum/default，并把脱敏 Schema 保存至 `.runtime/mcd-tools-schema.json`。它没有任何 create-order 路径。
+`backend/scripts/inspect_mcd_mcp_tools.py` 仅执行 `initialize → notifications/initialized → tools/list`，递归打印 Tool 的 nested `items/properties` schema，并把脱敏 Schema 保存至 `.runtime/mcd-tools-schema.json`。它没有任何 create-order 路径。
 
 `backend/scripts/live_mcd_smoke_test.py` 在 Token 为空、`--read-only` 或创建开关关闭时不会创建真实订单。它不会访问、打开或支付 `payH5Url`。
 
@@ -230,13 +230,18 @@ ALLOW_LIVE_ORDER_CREATION=false
 ```powershell
 cd backend
 .\.venv\Scripts\python.exe scripts\inspect_mcd_mcp_tools.py
+.\.venv\Scripts\python.exe scripts\inspect_mcd_mcp_tools.py --tool calculate-price
 ```
 
 然后只读走通门店、菜单、详情、报价：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "麦金卡四件套"
+.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "麦金卡四件套" --debug-snapshot
 ```
+
+多个门店或套餐候选时脚本会列出 MCP 返回的名称、地址/价格与 Code，并要求输入序号；绝不会自动选择第一项。也可使用 `--store-code` 或 `--product-code`，但脚本会先验证该 Code 位于本次 MCP 候选中。`--stop-after stores|menu|detail|price` 可安全地停止联调；`--debug-snapshot` 才会将脱敏只读响应保存至 `.runtime/mcd-readonly-debug/`。
+
+`calculate-price` / `create-order` 的 `items` 使用官方嵌套 DTO：每个商品至少为 `productCode` + `quantity`，特调使用 `modification.values[]` 的 `code/key/quantity`，套餐选项使用 `roundList[].round` 与 `comboItemList[].code/quantity`。响应中的 `productName`、`roundCode`、`roundName` 和内部 `customizations` 不会被发送给 MCP。
 
 仅当你同时：
 

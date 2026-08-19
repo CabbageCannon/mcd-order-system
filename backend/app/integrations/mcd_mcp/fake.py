@@ -18,12 +18,16 @@ class FakeMcDonaldsMCPClient:
         self.detail = detail or {
             "productCode": "COMBO_GOLD_A",
             "name": "麦金卡四件套",
-            "components": [
-                {"role": "main", "productCode": "BURGER_SPICY", "name": "麦辣鸡腿堡"},
-                {"role": "side", "productCode": "FRIES_M", "name": "中薯"},
-                {"role": "drink", "productCode": "COKE_M", "name": "中杯可乐"},
-            ],
-            "customizations": [{"code": "LESS_ICE", "name": "少冰", "target": "中杯可乐"}],
+            "roundList": [{"round": "R1", "comboItemList": [
+                {"role": "main", "code": "BURGER_SPICY", "name": "麦辣鸡腿堡", "quantity": 1, "isDefault": 1},
+                {"role": "side", "code": "FRIES_M", "name": "中薯", "quantity": 1, "isDefault": 1},
+                {"role": "drink", "code": "COKE_M", "name": "中杯可乐", "quantity": 1, "isDefault": 1},
+            ]}],
+            "modificationList": [{
+                "code": "LESS_ICE", "name": "少冰", "target": "中杯可乐", "isDefault": 1,
+                "selectedKey": "LESS_ICE", "unselectedKey": "NORMAL_ICE",
+                "selectedQuantity": 1, "unselectedQuantity": 0,
+            }],
         }
         self.price_cents = price_cents
         self.create_timeout = create_timeout
@@ -39,8 +43,8 @@ class FakeMcDonaldsMCPClient:
             McpToolDefinition("query-nearby-stores", "official pickup store search", {"type": "object", "properties": {"city": {"type": "string"}, "keyword": {"type": "string"}, "searchType": {"type": "integer"}, "beType": {"type": "integer"}}, "required": ["city", "keyword", "searchType", "beType"]}),
             McpToolDefinition("query-meals", "official pickup menu", {"type": "object", "properties": {"storeCode": {"type": "string"}, "orderType": {"type": "integer"}, "beType": {"type": "integer"}}, "required": ["storeCode", "orderType", "beType"]}),
             McpToolDefinition("query-meal-detail", "official pickup meal detail", {"type": "object", "properties": {"storeCode": {"type": "string"}, "orderType": {"type": "integer"}, "beType": {"type": "integer"}, "code": {"type": "string"}}, "required": ["storeCode", "orderType", "beType", "code"]}),
-            McpToolDefinition("calculate-price", "official pickup price", {"type": "object", "properties": {"storeCode": {"type": "string"}, "orderType": {"type": "integer"}, "beType": {"type": "integer"}, "items": {"type": "array"}}, "required": ["storeCode", "orderType", "beType", "items"]}),
-            McpToolDefinition("create-order", "create an unpaid pickup order", {"type": "object", "properties": {"storeCode": {"type": "string"}, "orderType": {"type": "integer"}, "beType": {"type": "integer"}, "takeWayCode": {"type": "string"}, "items": {"type": "array"}}, "required": ["storeCode", "orderType", "beType", "takeWayCode", "items"]}),
+            McpToolDefinition("calculate-price", "official pickup price", {"type": "object", "properties": {"storeCode": {"type": "string"}, "orderType": {"type": "integer"}, "beType": {"type": "integer"}, "items": _items_schema()}, "required": ["storeCode", "orderType", "beType", "items"]}),
+            McpToolDefinition("create-order", "create an unpaid pickup order", {"type": "object", "properties": {"storeCode": {"type": "string"}, "orderType": {"type": "integer"}, "beType": {"type": "integer"}, "takeWayCode": {"type": "string"}, "items": _items_schema()}, "required": ["storeCode", "orderType", "beType", "takeWayCode", "items"]}),
             McpToolDefinition("query-order", "query order status", {"type": "object", "properties": {"orderId": {"type": "string"}}, "required": ["orderId"]}),
             McpToolDefinition("order-list", "list order history", {"type": "object", "properties": {"storeCode": {"type": "string"}}, "required": []}),
         ]
@@ -54,8 +58,10 @@ class FakeMcDonaldsMCPClient:
         if tool_name == "query-meal-detail":
             return deepcopy(self.detail)
         if tool_name == "calculate-price":
+            _validate_request_items(arguments)
             return {"data": {"totalCents": self.price_cents, "itemCents": self.price_cents, "discountCents": 0, "discountType": "MCGOLD", "takeWayList": [{"code": "DINE_IN", "name": "店内取餐"}]}}
         if tool_name == "create-order":
+            _validate_request_items(arguments)
             self.create_calls += 1
             if self.create_timeout:
                 raise McpCreateUnknownResultError("Fake create-order timed out.")
@@ -65,3 +71,33 @@ class FakeMcDonaldsMCPClient:
         if tool_name == "order-list":
             return {"orders": []}
         raise AssertionError(f"Unexpected fake tool: {tool_name}")
+
+
+def _items_schema() -> dict[str, Any]:
+    modification = {"type": "object", "properties": {"values": {"type": "array", "items": {"type": "object", "properties": {"code": {"type": "string"}, "key": {"type": "string"}, "quantity": {"type": "integer"}}, "required": ["code", "key", "quantity"]}}}, "required": ["values"]}
+    combo = {"type": "object", "properties": {"code": {"type": "string"}, "quantity": {"type": "integer"}, "modification": modification}, "required": ["code", "quantity"]}
+    round_item = {"type": "object", "properties": {"round": {"type": "string"}, "comboItemList": {"type": "array", "items": combo}}, "required": ["round", "comboItemList"]}
+    return {"type": "array", "items": {"type": "object", "properties": {"productCode": {"type": "string"}, "quantity": {"type": "integer"}, "modification": modification, "roundList": {"type": "array", "items": round_item}}, "required": ["productCode", "quantity"]}}
+
+
+def _validate_modification(value: Any) -> None:
+    assert isinstance(value, dict) and isinstance(value.get("values"), list) and value["values"], "modification.values is required"
+    for option in value["values"]:
+        assert isinstance(option, dict) and isinstance(option.get("code"), str) and isinstance(option.get("key"), str), "modification value needs code/key"
+        assert isinstance(option.get("quantity"), int) and option["quantity"] >= 0, "modification quantity must be >= 0"
+
+
+def _validate_request_items(arguments: dict[str, Any]) -> None:
+    items = arguments.get("items")
+    assert isinstance(items, list) and items, "items must be a non-empty list"
+    for item in items:
+        assert isinstance(item, dict) and "customizations" not in item, "response-only customizations must not be sent"
+        assert isinstance(item.get("productCode"), str) and isinstance(item.get("quantity"), int) and item["quantity"] >= 1, "item needs productCode and quantity >= 1"
+        if "modification" in item:
+            _validate_modification(item["modification"])
+        for round_item in item.get("roundList", []):
+            assert isinstance(round_item.get("round"), str), "roundList uses request field round"
+            for combo in round_item.get("comboItemList", []):
+                assert isinstance(combo.get("code"), str) and isinstance(combo.get("quantity"), int) and combo["quantity"] >= 1, "combo needs code and quantity"
+                if "modification" in combo:
+                    _validate_modification(combo["modification"])

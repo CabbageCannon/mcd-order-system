@@ -14,7 +14,8 @@ from app.core.errors import BusinessError
 from app.integrations.llm import FACT_KEYS, IntentParserProtocol, build_intent_parser
 from app.integrations.mcd_mcp.errors import McpCreateUnknownResultError, McpError
 from app.integrations.mcd_mcp.normalizers import (
-    items_snapshot_hash, normalize_price_quote, normalized_discount_type, pickup_take_way_code, resolve_meal, selected_with_order,
+    items_snapshot_hash, normalize_price_quote, normalized_discount_type, pickup_take_way_code,
+    provider_product_code, provider_record_code, provider_record_name, provider_store_code, resolve_meal, selected_with_order,
 )
 from app.integrations.mcd_mcp.schemas import McdOrderContext, McpClientProtocol
 from app.integrations.mcd_mcp.tools import McpToolAdapter
@@ -31,18 +32,13 @@ def _normalized(value: str) -> str:
 
 
 def _candidate_id(candidate: dict[str, Any]) -> str:
-    for key in ("storeId", "store_id", "storeCode", "store_code", "productCode", "product_code", "id", "code"):
-        value = candidate.get(key)
-        if value is not None:
-            return str(value)
+    if value := provider_record_code(candidate):
+        return value
     raise BusinessError("MCP_SCHEMA_CHANGED", "MCP 候选结果未返回稳定标识。", 502)
 
 
 def _candidate_name(candidate: dict[str, Any]) -> str:
-    for key in ("displayName", "display_name", "name", "title"):
-        if isinstance(candidate.get(key), str):
-            return candidate[key]
-    return _candidate_id(candidate)
+    return provider_record_name(candidate) or _candidate_id(candidate)
 
 
 def _records(payload: dict[str, Any], keys: tuple[str, ...]) -> list[dict[str, Any]]:
@@ -114,7 +110,7 @@ class AgentOrderService:
 
     @staticmethod
     def _store_context(intent: dict[str, Any], store: dict[str, Any]) -> McdOrderContext:
-        store_code = _value(store, "storeCode", "store_code", "storeId", "store_id")
+        store_code = provider_store_code(store)
         if not store_code:
             raise BusinessError("MCP_SCHEMA_CHANGED", "MCP 门店结果未返回 storeCode/storeId。", 502)
         return McdOrderContext(
@@ -212,7 +208,9 @@ class AgentOrderService:
                     return self._set(order, AgentStatus.NEEDS_MEAL_CONFIRMATION, "MEAL_NEEDS_CONFIRMATION", "套餐候选不唯一，请管理员选择。", fields={"resolved_items": {"meal_candidates": candidates}})
                 order = self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"已从当前门店菜单确认套餐：{_candidate_name(candidates[0])}。", fields={"resolved_items": {"selected_meal": candidates[0], "meal_candidates": candidates}})
             meal = order.resolved_items["selected_meal"]
-            product_code = _candidate_id(meal)
+            product_code = provider_product_code(meal)
+            if not product_code:
+                raise BusinessError("MCP_SCHEMA_CHANGED", "MCP 菜单候选未返回 productCode。", 502)
             detail_context = store_context.with_updates(product_code=product_code)
             detail = await self._call_tool(order, "get_meal_detail", detail_context)
             if selected_with_order(detail) and not self.config.allow_with_order_card_purchase:
@@ -266,7 +264,7 @@ class AgentOrderService:
         if order.agent_status != AgentStatus.NEEDS_STORE_CONFIRMATION.value:
             raise BusinessError("INVALID_AGENT_STATE", "当前订单不需要选择门店。", 409)
         candidates = (order.resolved_store or {}).get("candidates", [])
-        selected = next((item for item in candidates if isinstance(item, dict) and _candidate_id(item) == candidate_id), None)
+        selected = next((item for item in candidates if isinstance(item, dict) and provider_store_code(item) == candidate_id), None)
         if not selected:
             raise BusinessError("INVALID_STORE_SELECTION", "所选门店不在 MCP 返回的候选范围内。", 400)
         self._set(order, AgentStatus.RESOLVING_MEAL, "STORE_RESOLVED", f"管理员确认门店：{_candidate_name(selected)}。", fields={"resolved_store": {"selected": selected, "candidates": candidates}})
@@ -277,7 +275,7 @@ class AgentOrderService:
         if order.agent_status != AgentStatus.NEEDS_MEAL_CONFIRMATION.value:
             raise BusinessError("INVALID_AGENT_STATE", "当前订单不需要选择套餐。", 409)
         candidates = (order.resolved_items or {}).get("meal_candidates", [])
-        selected = next((item for item in candidates if isinstance(item, dict) and _candidate_id(item) == candidate_id), None)
+        selected = next((item for item in candidates if isinstance(item, dict) and provider_product_code(item) == candidate_id), None)
         if not selected:
             raise BusinessError("INVALID_MEAL_SELECTION", "所选套餐不在 MCP 返回的候选范围内。", 400)
         self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"管理员确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": {"selected_meal": selected, "meal_candidates": candidates}})

@@ -29,7 +29,7 @@ class ToolListClient(FakeMcDonaldsMCPClient):
 def pickup_context() -> McdOrderContext:
     return McdOrderContext(
         city="广州市", store_query="五山", store_code="STORE_WUSHAN", be_code="MUST_NOT_SEND",
-        product_code="MCP_MENU_CODE", resolved_mcd_items=[{"productCode": "MCP_MENU_CODE"}],
+        product_code="MCP_MENU_CODE", resolved_mcd_items=[{"productCode": "MCP_MENU_CODE", "quantity": 1}],
         take_way_code="DINE_IN", order_type=1, be_type=1, search_type=2,
     )
 
@@ -108,7 +108,7 @@ def test_schema_conditional_required_field_is_checked_before_request():
     )
     with pytest.raises(McpToolSchemaChangedError, match="requires takeWayCode"):
         McpToolAdapter(FakeMcDonaldsMCPClient()).build_create_order_arguments(
-            definition, McdOrderContext(resolved_mcd_items=[{"productCode": "MCP_MENU_CODE"}]),
+            definition, McdOrderContext(resolved_mcd_items=[{"productCode": "MCP_MENU_CODE", "quantity": 1}]),
         )
 
 
@@ -122,6 +122,13 @@ def test_price_and_create_use_the_exact_same_frozen_items():
     context = pickup_context()
     adapter = McpToolAdapter(FakeMcDonaldsMCPClient())
     assert adapter.build_calculate_price_arguments(calculate, context)["items"] == adapter.build_create_order_arguments(create, context)["items"]
+
+
+def test_adapter_rejects_response_only_customizations_before_calling_mcp():
+    calculate = tool("calculate-price", {"items": {}}, ["items"])
+    invalid = McdOrderContext(resolved_mcd_items=[{"productCode": "MCP_MENU_CODE", "quantity": 1, "customizations": []}])
+    with pytest.raises(McpToolSchemaChangedError, match="customizations"):
+        McpToolAdapter(FakeMcDonaldsMCPClient()).build_calculate_price_arguments(calculate, invalid)
 
 
 def test_list_orders_capability_is_available_for_manual_unknown_result_recovery():

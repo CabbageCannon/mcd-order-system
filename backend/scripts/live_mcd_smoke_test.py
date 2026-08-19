@@ -1,4 +1,4 @@
-"""Manual official-MCP smoke test. Payment is never requested or opened."""
+"""Manual official-MCP smoke test. It never creates or pays by default."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -15,28 +16,49 @@ from app.core.config import settings
 from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.client import McDonaldsMCPClient
 from app.integrations.mcd_mcp.errors import McpError
-from app.integrations.mcd_mcp.normalizers import items_snapshot_hash, normalize_price_quote, pickup_take_way_code, resolve_meal, string_value
+from app.integrations.mcd_mcp.normalizers import (
+    CandidateSelectionError, items_snapshot_hash, normalize_price_quote, pickup_take_way_code,
+    provider_address, provider_distance, provider_product_code, provider_record_name, provider_store_code,
+    resolve_meal, select_provider_candidate, string_value,
+)
 from app.integrations.mcd_mcp.schemas import McdOrderContext
 from app.integrations.mcd_mcp.tools import McpToolAdapter
-from app.services.agent_orders import _candidate_id, _candidate_name, _records
+from app.services.agent_orders import _records
+
+
+SENSITIVE_SNAPSHOT_KEY_PARTS = ("authorization", "token", "api_key", "apikey", "password", "secret", "payh5url", "pay_h5_url")
+
+
+def _redact_snapshot(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {
+            key: "[REDACTED]" if any(part in key.lower() for part in SENSITIVE_SNAPSHOT_KEY_PARTS) else _redact_snapshot(item)
+            for key, item in value.items()
+        }
+    if isinstance(value, list):
+        return [_redact_snapshot(item) for item in value]
+    return value
+
+
+def save_debug_snapshot(stage: str, payload: dict[str, Any], enabled: bool) -> None:
+    if not enabled:
+        return
+    directory = Path(__file__).resolve().parents[2] / ".runtime" / "mcd-readonly-debug"
+    directory.mkdir(parents=True, exist_ok=True)
+    (directory / f"{stage}.json").write_text(json.dumps(_redact_snapshot(payload), ensure_ascii=False, indent=2), encoding="utf-8")
+    print(f"DEBUG SNAPSHOT SAVED: {directory / f'{stage}.json'}")
 
 
 def save_result(*, store: dict, meal: dict, quote: dict, order_id: str | None, provider_status: str | None) -> Path:
-    """Persist the requested safe audit fields only—never credentials or payH5Url."""
     output_dir = Path(__file__).resolve().parents[2] / ".runtime"
     output_dir.mkdir(parents=True, exist_ok=True)
     output_path = output_dir / "live-mcd-smoke-results.jsonl"
     record = {
         "timestamp": datetime.now(UTC).isoformat(),
-        "storeCode": string_value(store, "storeCode", "store_code", "storeId", "store_id"),
-        "storeName": _candidate_name(store),
-        "productCode": string_value(meal, "productCode", "product_code", "code"),
-        "productName": _candidate_name(meal),
-        "calculatedPrice": quote.get("final_price_cents"),
-        "discountType": quote.get("provider_discount_type"),
-        "orderId": order_id,
-        "providerStatus": provider_status,
-        "payment": "NOT_ATTEMPTED",
+        "storeCode": provider_store_code(store), "storeName": provider_record_name(store),
+        "productCode": provider_product_code(meal), "productName": provider_record_name(meal),
+        "calculatedPrice": quote.get("final_price_cents"), "discountType": quote.get("provider_discount_type"),
+        "orderId": order_id, "providerStatus": provider_status, "payment": "NOT_ATTEMPTED",
     }
     with output_path.open("a", encoding="utf-8") as output:
         output.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -44,22 +66,76 @@ def save_result(*, store: dict, meal: dict, quote: dict, order_id: str | None, p
 
 
 def store_context(city: str, store_query: str, meal_query: str, store: dict) -> McdOrderContext:
-    store_code = string_value(store, "storeCode", "store_code", "storeId", "store_id")
+    store_code = provider_store_code(store)
     if not store_code:
-        raise BusinessError("MCP_SCHEMA_CHANGED", "门店响应未返回 storeCode/storeId。", 502)
+        raise BusinessError("MCP_SCHEMA_CHANGED", "门店响应未返回 storeCode。", 502)
     return McdOrderContext(
         city=city or None, store_query=store_query, meal_query=meal_query, store_code=store_code,
-        store_name=_candidate_name(store), order_type=1, be_type=1, search_type=2,
+        store_name=provider_record_name(store), order_type=1, be_type=1, search_type=2,
         reservation_date=string_value(store, "reservationDate", "reservation_date"),
     )
+
+
+def print_store_candidates(stores: list[dict[str, Any]]) -> None:
+    for index, store in enumerate(stores, start=1):
+        print(f"\n[{index}]")
+        print(f"Name: {provider_record_name(store) or '(unavailable)'}")
+        print(f"Address: {provider_address(store) or '(unavailable)'}")
+        print(f"Distance: {provider_distance(store) or '(unavailable)'}")
+        print(f"StoreCode: {provider_store_code(store) or '(unavailable)'}")
+
+
+def print_meal_candidates(meals: list[dict[str, Any]]) -> None:
+    for index, meal in enumerate(meals, start=1):
+        print(f"\n[{index}]")
+        print(f"Name: {provider_record_name(meal) or '(unavailable)'}")
+        print(f"ProductCode: {provider_product_code(meal) or '(unavailable)'}")
+        print(f"CurrentPrice: {string_value(meal, 'currentPrice', 'current_price') or '(unavailable)'}")
+        print(f"OriginalPrice: {string_value(meal, 'originalPrice', 'original_price') or '(unavailable)'}")
+        print(f"DiscountType: {string_value(meal, 'discountType', 'discount_type') or '(unavailable)'}")
+
+
+def choose_candidate(
+    candidates: list[dict[str, Any]], *, label: str, code_label: str, code_getter: Callable[[dict[str, Any]], str | None],
+    specified_code: str | None, input_fn: Callable[[str], str] = input,
+) -> dict[str, Any] | None:
+    if not candidates:
+        print(f"{label} SEARCH FAIL: no {'stores' if label == 'STORE' else 'matching meals'} found")
+        return None
+    try:
+        if len(candidates) > 1 and not specified_code:
+            if not sys.stdin.isatty():
+                raise CandidateSelectionError("MANUAL_SELECTION_REQUIRED", "interactive input is required; supply the verified code option instead")
+            selection = input_fn(f"\nSelect {'store' if label == 'STORE' else 'meal'} [1-{len(candidates)}]: ")
+            return select_provider_candidate(candidates, code_getter=code_getter, selection_text=selection)
+        return select_provider_candidate(candidates, code_getter=code_getter, specified_code=specified_code)
+    except CandidateSelectionError as error:
+        print(f"{label} SELECTION FAIL:")
+        if error.code == "SPECIFIED_CODE_NOT_FOUND":
+            print(f"specified {code_label} is not present in the current MCP candidates.")
+        else:
+            print(error.message)
+        return None
+
+
+def stopped_after(requested: str | None, stage: str) -> bool:
+    if requested != stage:
+        return False
+    print(f"STOP AFTER: {stage}")
+    print("PAYMENT: NOT ATTEMPTED")
+    return True
 
 
 async def main() -> int:
     parser = argparse.ArgumentParser(description="Official McDonald's MCP smoke test (payment is never attempted).")
     parser.add_argument("--city", default="", help="Textual city intent, for example 广州市.")
     parser.add_argument("--store-query", required=True, help="Precise store keyword, for example 五山.")
+    parser.add_argument("--store-code", help="Exact storeCode, validated against this query-nearby-stores response.")
     parser.add_argument("--meal-query", required=True, help="Exact meal name to find in the live menu.")
-    parser.add_argument("--read-only", action="store_true", help="Always stop after calculate-price, even if live creation is enabled.")
+    parser.add_argument("--product-code", help="Exact productCode, validated against this query-meals response.")
+    parser.add_argument("--read-only", action="store_true", help="Always stop after calculate-price.")
+    parser.add_argument("--debug-snapshot", action="store_true", help="Save redacted read-only MCP responses under .runtime/mcd-readonly-debug.")
+    parser.add_argument("--stop-after", choices=("stores", "menu", "detail", "price"), help="Stop safely after a completed read-only stage.")
     parser.add_argument("--max-orders", type=int, default=1, help="Maximum create attempts; capped by LIVE_TEST_MAX_ORDERS.")
     args = parser.parse_args()
     if not settings.mcd_mcp_token:
@@ -76,41 +152,71 @@ async def main() -> int:
         tools = await adapter.refresh_tools()
         print("MCP CONNECTED")
         print("TOOLS LIST PASS:", ", ".join(tool.name for tool in tools))
+
         search = McdOrderContext(city=args.city or None, store_query=args.store_query, meal_query=args.meal_query, order_type=1, be_type=1, search_type=2)
         current_capability = "search_stores"
         print(f"CALL {adapter.expected_tool_name(current_capability)}")
-        stores = _records(await adapter.call("search_stores", search), ("stores", "restaurants", "items", "data"))
-        if len(stores) != 1:
-            print("STORE SEARCH FAIL: manual selection required")
+        store_result = await adapter.call("search_stores", search)
+        save_debug_snapshot("stores", store_result, args.debug_snapshot)
+        stores = _records(store_result, ("stores", "restaurants", "items", "data"))
+        if not stores:
+            print("STORE SEARCH FAIL: no stores found")
             return 2
-        store = stores[0]
+        print("STORE SEARCH PASS" if len(stores) == 1 else f"STORE SEARCH PASS: {len(stores)} candidates")
+        if len(stores) > 1:
+            print_store_candidates(stores)
+        if stopped_after(args.stop_after, "stores"):
+            return 0
+        store = choose_candidate(stores, label="STORE", code_label="storeCode", code_getter=provider_store_code, specified_code=args.store_code)
+        if not store:
+            return 2
+
         context = store_context(args.city, args.store_query, args.meal_query, store)
-        print("STORE SEARCH PASS")
         current_capability = "get_menu"
         print(f"CALL {adapter.expected_tool_name(current_capability)}")
-        menu = _records(await adapter.call("get_menu", context), ("products", "menu", "items", "data"))
-        meals = [item for item in menu if args.meal_query.replace(" ", "") in _candidate_name(item).replace(" ", "")]
-        if len(meals) != 1:
-            print("MENU FAIL: manual meal selection required")
+        menu_result = await adapter.call("get_menu", context)
+        save_debug_snapshot("menu", menu_result, args.debug_snapshot)
+        menu = _records(menu_result, ("products", "menu", "items", "data"))
+        query = args.meal_query.replace(" ", "")
+        meals = [item for item in menu if query in (provider_record_name(item) or "").replace(" ", "")]
+        if not meals:
+            print("MENU FAIL: no matching meals found")
             return 2
-        meal = meals[0]
-        product_code = _candidate_id(meal)
-        print("MENU PASS")
+        print("MENU PASS" if len(meals) == 1 else f"MENU PASS: {len(meals)} candidates")
+        if len(meals) > 1:
+            print_meal_candidates(meals)
+        if stopped_after(args.stop_after, "menu"):
+            return 0
+        meal = choose_candidate(meals, label="MENU", code_label="productCode", code_getter=provider_product_code, specified_code=args.product_code)
+        if not meal:
+            return 2
+        product_code = provider_product_code(meal)
+        if not product_code:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "query-meals 候选未返回 productCode。", 502)
+
         detail_context = context.with_updates(product_code=product_code)
         current_capability = "get_meal_detail"
         print(f"CALL {adapter.expected_tool_name(current_capability)}")
         detail = await adapter.call("get_meal_detail", detail_context)
+        save_debug_snapshot("meal-detail", detail, args.debug_snapshot)
+        print("MEAL DETAIL PASS")
+        if stopped_after(args.stop_after, "detail"):
+            return 0
+        # The smoke test deliberately keeps the provider's isDefault=1 choices.
         resolved = resolve_meal(detail, product_code=product_code, intent={"main": "", "side": "", "drink": "", "customizations": []})
         frozen_items = resolved.mcp_ready_items()
-        price_context = detail_context.with_updates(resolved_mcd_items=frozen_items, customizations=[])
-        print("MEAL DETAIL PASS")
+        price_context = detail_context.with_updates(resolved_mcd_items=frozen_items)
+
         current_capability = "calculate_price"
         print(f"CALL {adapter.expected_tool_name(current_capability)}")
         price_result = await adapter.call("calculate_price", price_context)
+        save_debug_snapshot("calculate-price", price_result, args.debug_snapshot)
+        print("CALCULATE PRICE PASS")
+        if stopped_after(args.stop_after, "price"):
+            return 0
         normalized_quote = normalize_price_quote(price_result)
         price_context = price_context.with_updates(take_way_code=pickup_take_way_code(price_result))
         quote = {**normalized_quote.as_dict(), "items_snapshot_hash": items_snapshot_hash(frozen_items)}
-        print("CALCULATE PRICE PASS")
         print(f"Calculated price: ¥{normalized_quote.final_price_cents / 100:.2f}")
     except (McpError, BusinessError) as error:
         detail = getattr(error, "detail", {})
@@ -130,17 +236,12 @@ async def main() -> int:
         print(f"CREATE ORDER SKIPPED: {reason}")
         print("PAYMENT: NOT ATTEMPTED")
         return 0
+    # This path remains opt-in and is intentionally unreachable for the
+    # requested read-only workflow. It keeps the existing exact CREATE gate.
     if not sys.stdin.isatty():
         print("CREATE ORDER REFUSED: an interactive terminal is required.")
         return 2
-    print("\n===================================")
-    print("A real unpaid McDonald's order is about to be created.")
-    print(f"Store: {_candidate_name(store)}")
-    print(f"Product: {_candidate_name(meal)}")
-    print(f"Amount: ¥{normalized_quote.final_price_cents / 100:.2f}")
-    print(f"Created test orders: 0 / {settings.live_test_max_orders}")
-    print("This script will not pay or open the payment URL.")
-    print("Type CREATE to continue:")
+    print("Type CREATE to create one real unpaid order (payment will not be opened):")
     if input().strip() != "CREATE":
         print("CREATE ORDER CANCELLED by operator.")
         return 0
@@ -152,7 +253,6 @@ async def main() -> int:
         if not order_id:
             print("CREATE ORDER RESULT UNKNOWN: no order ID returned; do not retry automatically.")
             return 1
-        print("Payment link received: YES") if string_value(created, "payH5Url", "pay_h5_url") else print("Payment link received: NO")
         current_capability = "query_order"
         print(f"CALL {adapter.expected_tool_name(current_capability)}")
         provider = await adapter.call("query_order", context.with_updates(order_id=order_id))
@@ -165,7 +265,6 @@ async def main() -> int:
     print("query-order status:", status)
     print("PAYMENT: NOT ATTEMPTED")
     print("saved result:", saved_to)
-    print("This is a real unpaid test order. Check it manually in the official McDonald's account; do not pay it for this test.")
     return 0
 
 

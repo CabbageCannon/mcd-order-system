@@ -89,7 +89,7 @@ def test_llm_fact_injection_and_invalid_customization_are_rejected(db):
     assert code(injection.value) == "LLM_FACT_INJECTION"
 
     invalid_detail = FakeMcDonaldsMCPClient().detail
-    invalid_detail["customizations"] = []
+    invalid_detail["modificationList"] = []
     service = make_service(db, FakeMcDonaldsMCPClient(detail=invalid_detail))
     with pytest.raises(HTTPException) as customization:
         run(service.run(agent_order(db, service, "AGENT005").id))
