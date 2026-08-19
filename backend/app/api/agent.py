@@ -83,3 +83,9 @@ async def create_mcd_order(order_id: int, body: AgentCreateConfirmation, request
 async def query_mcd_order(order_id: int, request: Request, db: Session = Depends(get_db), _: str = Depends(require_admin)):
     order_service = service(db, request)
     return order_service.admin_payload(await order_service.query_order(order_id))
+
+
+@router.get("/agent/orders/{order_id}/recent-provider-orders")
+async def list_recent_provider_orders(order_id: int, request: Request, db: Session = Depends(get_db), _: str = Depends(require_admin)):
+    order_service = service(db, request)
+    return await order_service.list_recent_provider_orders(order_id)

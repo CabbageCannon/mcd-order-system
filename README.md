@@ -90,9 +90,31 @@ LIVE_TEST_MAX_ORDERS=2
 MIN_PROFIT_CENTS=100
 MAX_AGENT_STEPS=20
 MCD_TOOL_TIMEOUT_SECONDS=15
+ALLOW_WITH_ORDER_CARD_PURCHASE=false
 ```
 
-真实 `.env` 已由 `.gitignore` 排除；示例文件中的 `MCD_MCP_TOKEN` 与 `LLM_API_KEY` 必须保持为空。生产环境优先使用 `ADMIN_PASSWORD_HASH`，而不是原始密码环境变量。
+`backend/.env` 是唯一的后端配置来源：无论从项目根目录、`backend/` 目录、测试还是一键脚本启动，都会读取此文件；根目录 `.env` 不会被后端加载。真实 `.env` 已由 `.gitignore` 排除；示例文件中的 `MCD_MCP_TOKEN` 与 `LLM_API_KEY` 必须保持为空。
+
+生产环境优先使用 `ADMIN_PASSWORD_HASH`，而不是原始密码环境变量。若同时设置两个值，**Hash 优先**，此时修改 `ADMIN_PASSWORD` 不会改变登录密码。Hash 可使用 `$2b$...` 或引号包裹的 `$2b$...`；不要写成 Python bytes literal（例如 `b"$2b$..."`）。格式错误会返回 `ADMIN_PASSWORD_HASH_FORMAT_INVALID`，而不是伪装成密码错误。
+
+### 管理员认证与重启诊断
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe scripts\diagnose_admin_auth.py
+# 仅在本机交互终端进行一次不落盘的密码验证：
+.\.venv\Scripts\python.exe scripts\diagnose_admin_auth.py --check-password
+```
+
+诊断脚本只输出是否配置、Hash 前缀/长度和 JWT 是否为默认值，绝不显示密码、完整 Hash 或 JWT Secret。
+
+`Settings` 在 Python import 时读取环境变量。因此修改 `backend/.env` 后必须重启服务：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\start.ps1 -Restart
+```
+
+一键脚本会在 `.runtime/backend.pid` 和 `.runtime/frontend.pid` 记录**已验证的监听进程**。普通启动遇到本项目已记录的后端会明确提示环境变量尚未生效；`-Restart` 仅停止 PID 与启动时间均匹配的受管进程。占用端口但未被本项目记录的进程不会被自动结束。
 
 ### 手动启动
 
@@ -126,8 +148,9 @@ npm run dev
 - calculate-price
 - create-order
 - query-order
+- order-list / history（仅用于 `UNKNOWN_CREATE_RESULT` 后的人工核对）
 
-找不到工具、多个工具歧义或必填参数不兼容时会返回 `MCP_TOOL_MISSING` / `MCP_TOOL_SCHEMA_CHANGED`，不会伪造请求参数。真实 MCP 返回的 schema 永远优先于本项目的预期。
+每种能力各自使用 `McdOrderContext` 和专属 Builder：门店查询只取城市/关键字，菜单读取复用 MCP 返回的 `storeCode` / `beCode`，详情复用菜单 `productCode`，报价与创建复用同一份冻结 `resolved_mcd_items`。找不到工具、多个工具歧义或 required 参数无法由 MCP 上下文、Schema default 或单值 enum 提供时会返回 `MCP_TOOL_MISSING` / `MCP_TOOL_SCHEMA_CHANGED`，不会伪造请求参数。真实 MCP 返回的 schema 永远优先于本项目的预期。
 
 如果配置 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL`，会使用 OpenAI-compatible LLM 仅解析 `store_query`、`meal_query`、主食/小食/饮料、定制意图和取餐方式。没有 LLM 配置时使用受限的规则解析器。无论哪种解析器，含有 ProductCode、门店 ID 或价格字段的 LLM 输出都会被拒绝。
 
@@ -198,7 +221,22 @@ npm run build
 ALLOW_LIVE_ORDER_CREATION=false
 ```
 
-因此 `backend/scripts/live_mcd_smoke_test.py` 在 Token 为空或创建开关关闭时不会创建真实订单。它不会访问、打开或支付 `payH5Url`。
+`backend/scripts/inspect_mcd_mcp_tools.py` 仅执行 `initialize → notifications/initialized → tools/list`，打印每个 Tool 的 required/property/type/description/enum/default，并把脱敏 Schema 保存至 `.runtime/mcd-tools-schema.json`。它没有任何 create-order 路径。
+
+`backend/scripts/live_mcd_smoke_test.py` 在 Token 为空、`--read-only` 或创建开关关闭时不会创建真实订单。它不会访问、打开或支付 `payH5Url`。
+
+先检查真实 Schema：
+
+```powershell
+cd backend
+.\.venv\Scripts\python.exe scripts\inspect_mcd_mcp_tools.py
+```
+
+然后只读走通门店、菜单、详情、报价：
+
+```powershell
+.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "麦金卡四件套"
+```
 
 仅当你同时：
 
@@ -209,12 +247,17 @@ ALLOW_LIVE_ORDER_CREATION=false
 
 脚本才会创建一笔真实的**未支付**测试订单。单次运行被 `LIVE_TEST_MAX_ORDERS` 硬限制（默认 2；脚本默认请求 1），创建失败或超时也绝不自动重试。
 
-```powershell
-cd backend
-.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --store-query "广州五山" --meal-query "麦金卡四件套"
-```
+即使将来开启建单，传入 `--read-only` 仍会强制停止在 `calculate-price`。脚本只把 `timestamp`、门店/商品 Code 与名称、计算金额、优惠类型、订单 ID、Provider 状态和 `payment=NOT_ATTEMPTED` 写入 `.runtime/live-mcd-smoke-results.jsonl`；绝不写 Token、Authorization、支付链接或 LLM Key。创建后只调用 `query-order`，并明确输出 `payment: NOT ATTEMPTED`。请在官方麦当劳账号中人工处理未支付测试订单；不要为 Smoke Test 支付。
 
-脚本创建后只调用 `query-order`，并明确输出 `payment: NOT ATTEMPTED`。请在官方麦当劳账号中人工处理未支付测试订单；不要为 Smoke Test 支付。
+## 推荐验证顺序
+
+1. `python scripts/diagnose_admin_auth.py`，确认实际使用的是 `backend/.env`、Hash/PASSWORD 来源与 JWT 配置。
+2. `python -m pytest -q`。
+3. `cd ../frontend && npm run build`。
+4. `powershell -ExecutionPolicy Bypass -File .\start.ps1 -Restart`，登录 `/admin/agent`。
+5. 配置 Token 后运行 `inspect_mcd_mcp_tools.py`，以真实 Schema 复核 Adapter。
+6. 运行带 `--read-only` 的 Smoke Test，并人工确认门店、菜单、套餐结构、合法 customization、权益、价格与 cents 单位。
+7. 未来另行明确授权后，才允许移除 `--read-only` 并将 `ALLOW_LIVE_ORDER_CREATION=true`。
 
 ## 当前限制
 

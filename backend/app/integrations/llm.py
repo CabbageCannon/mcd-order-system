@@ -9,7 +9,12 @@ from app.core.config import Settings, settings
 from app.core.errors import BusinessError
 
 
-FACT_KEYS = {"product_code", "productCode", "combo_code", "comboCode", "price", "price_cents", "store_id", "storeId"}
+FACT_KEYS = {
+    "product_code", "productCode", "combo_code", "comboCode", "price", "price_cents",
+    "store_id", "storeId", "store_code", "storeCode", "be_code", "beCode",
+    "order_type", "orderType", "be_type", "beType", "take_way_code", "takeWayCode",
+    "discount_type", "discountType", "with_order", "withOrder",
+}
 
 
 class IntentParserProtocol(Protocol):
@@ -21,7 +26,9 @@ class RuleBasedIntentParser:
 
     async def parse(self, raw_request: str) -> dict[str, Any]:
         lines = [line.strip() for line in raw_request.splitlines() if line.strip()]
-        store_query = next((line for line in lines if "店" in line or "麦当劳" in line), "")
+        store_line = next((line for line in lines if "店" in line or "麦当劳" in line), "")
+        city = "广州市" if "广州" in store_line else ""
+        store_query = store_line.replace("麦当劳", "").replace("广州", "").strip().removesuffix("店")
         meal_query = next((line for line in lines if "套餐" in line or "四件套" in line), "")
         main = next((line for line in lines if "堡" in line or "卷" in line), "")
         side = next((line for line in lines if "薯" in line or "鸡块" in line), "")
@@ -29,6 +36,7 @@ class RuleBasedIntentParser:
         customizations = [line for line in lines if any(word in line for word in ("少冰", "去冰", "不加", "少", "加冰")) and line != drink]
         takeaway_type = next((line for line in lines if any(word in line for word in ("店内", "外带", "外卖", "配送", "自取"))), "")
         return {
+            "city": city,
             "store_query": store_query,
             "meal_query": meal_query,
             "main": main,
@@ -52,7 +60,7 @@ class OpenAICompatibleIntentParser:
             return await RuleBasedIntentParser().parse(raw_request)
         prompt = (
             "Extract only customer intent from the request into JSON with exactly these keys: "
-            "store_query, meal_query, main, side, drink, customizations, takeaway_type. "
+            "city, store_query, meal_query, main, side, drink, customizations, takeaway_type. "
             "Never emit IDs, product codes, prices, store IDs, menu facts, or explanations.\n\nRequest:\n" + raw_request
         )
         try:
@@ -70,7 +78,7 @@ class OpenAICompatibleIntentParser:
         if not isinstance(parsed, dict) or FACT_KEYS.intersection(parsed):
             raise BusinessError("LLM_FACT_INJECTION", "LLM 输出包含不允许的麦当劳事实字段。", 400)
         return {
-            "store_query": str(parsed.get("store_query", "")), "meal_query": str(parsed.get("meal_query", "")),
+            "city": str(parsed.get("city", "")), "store_query": str(parsed.get("store_query", "")), "meal_query": str(parsed.get("meal_query", "")),
             "main": str(parsed.get("main", "")), "side": str(parsed.get("side", "")), "drink": str(parsed.get("drink", "")),
             "customizations": [str(item) for item in parsed.get("customizations", []) if isinstance(item, str)],
             "takeaway_type": str(parsed.get("takeaway_type", "")),

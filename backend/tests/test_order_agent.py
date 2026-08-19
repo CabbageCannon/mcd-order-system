@@ -45,7 +45,8 @@ def code(error: HTTPException) -> str:
 
 def test_rule_parser_extracts_intent_only():
     intent = run(RuleBasedIntentParser().parse(REQUEST))
-    assert intent["store_query"] == "广州五山店"
+    assert intent["city"] == "广州市"
+    assert intent["store_query"] == "五山"
     assert intent["meal_query"] == "麦金卡四件套"
     assert intent["customizations"] == ["可乐少冰"]
     assert "product_code" not in intent
@@ -58,7 +59,8 @@ def test_agent_full_mock_preview_and_profit(db):
     assert order.mcd_calculated_price == 1200
     assert order.expected_profit == 100
     assert order.resolved_items["product_code"] == "COMBO_GOLD_A"
-    assert order.resolved_items["customizations"] == [{"code": "LESS_ICE", "name": "少冰"}]
+    assert order.resolved_items["customizations"][0]["code"] == "LESS_ICE"
+    assert order.resolved_items["customizations"][0]["name"] == "少冰"
 
 
 def test_multiple_store_and_meal_candidates_require_confirmation(db):
@@ -183,3 +185,22 @@ def test_agent_enforces_persisted_mcp_step_limit(db):
     saved = service._order(order.id)
     assert saved.agent_status == AgentStatus.ERROR
     assert len([item for item in saved.agent_trace if item["event"] == "MCP_TOOL_CALLED"]) == 1
+
+
+def test_with_order_card_is_never_auto_purchased(db):
+    fake = FakeMcDonaldsMCPClient()
+    fake.detail["withOrder"] = True
+    service = make_service(db, fake, allow_with_order_card_purchase=False)
+    with pytest.raises(HTTPException) as blocked:
+        run(service.run(agent_order(db, service, "AGENT012").id))
+    assert code(blocked.value) == "WITH_ORDER_CARD_PURCHASE_DISABLED"
+    assert fake.create_calls == 0
+
+
+def test_unknown_create_result_can_only_use_provider_order_list_for_manual_recovery(db):
+    fake = FakeMcDonaldsMCPClient(create_timeout=True)
+    service = make_service(db, fake)
+    preview = run(service.run(agent_order(db, service, "AGENT013").id))
+    with pytest.raises(HTTPException):
+        run(service.create_order(preview.id, True))
+    assert run(service.list_recent_provider_orders(preview.id)) == {"orders": []}

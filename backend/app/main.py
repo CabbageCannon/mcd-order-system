@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -7,13 +8,24 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.api import admin, agent, customer
-from app.core.config import settings
+from app.core.config import admin_password_hash_issue, settings
 from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.client import build_mcp_registry
+
+logger = logging.getLogger("mcd_order_agent.config")
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    summary = settings.safe_summary()
+    logger.warning(
+        "Configuration summary: admin_username_configured=%s admin_password_source=%s jwt_secret=%s mcd_mcp_token_configured=%s live_creation=%s",
+        summary["admin_username_configured"], summary["admin_password_source"],
+        "DEFAULT" if summary["jwt_secret_using_default"] else "CUSTOM",
+        summary["mcd_mcp_token_configured"], "ENABLED" if summary["live_order_creation"] else "DISABLED",
+    )
+    if issue := admin_password_hash_issue(settings.admin_password_hash):
+        logger.error("ADMIN_PASSWORD_HASH_FORMAT_INVALID: %s", issue)
     app.state.mcd_mcp_registry = build_mcp_registry()
     await app.state.mcd_mcp_registry.refresh_health()
     yield

@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.config import settings
+from app.core.config import AdminPasswordHashFormatError, settings
 from app.core.errors import BusinessError
 from app.core.security import create_access_token, require_admin, verify_admin_password
 from app.db.session import get_db
@@ -109,7 +109,11 @@ def commit_or_conflict(db: Session, duplicate_message: str) -> None:
 
 @router.post("/login")
 def login(body: LoginRequest):
-    if body.username != settings.admin_username or not verify_admin_password(body.password):
+    try:
+        password_is_valid = verify_admin_password(body.password)
+    except AdminPasswordHashFormatError as error:
+        raise BusinessError("ADMIN_PASSWORD_HASH_FORMAT_INVALID", "服务器认证配置错误。", 500) from error
+    if body.username != settings.admin_username or not password_is_valid:
         raise BusinessError("INVALID_CREDENTIALS", "用户名或密码错误。", 401)
     return {"access_token": create_access_token(body.username), "token_type": "bearer"}
 
