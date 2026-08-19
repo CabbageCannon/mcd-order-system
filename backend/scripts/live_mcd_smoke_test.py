@@ -22,12 +22,13 @@ from app.integrations.mcd_mcp.errors import McpError
 from app.integrations.mcd_mcp.normalizers import (
     CandidateSelectionError, items_snapshot_hash, menu_product_candidates, normalize_price_quote, pickup_take_way_code,
     provider_address, provider_distance, provider_product_code, provider_record_name, provider_store_code,
-    resolve_meal, select_provider_candidate, string_value,
+    select_provider_candidate, string_value,
 )
 from app.integrations.mcd_mcp.schemas import McdOrderContext
 from app.integrations.mcd_mcp.tools import McpToolAdapter
 from app.services.agent_orders import _records
 from app.services.meal_matcher import MealCandidateMatcher
+from app.services.configuration_matcher import RoundChoiceMatcher, meal_detail_summary
 
 
 SENSITIVE_SNAPSHOT_KEY_PARTS = ("authorization", "token", "api_key", "apikey", "password", "secret", "payh5url", "pay_h5_url")
@@ -116,6 +117,38 @@ def print_take_way_options(payload: dict[str, Any]) -> None:
         print("TAKEWAY OPTIONS FROM MCP: " + ", ".join(rendered))
 
 
+def print_meal_detail_summary(summary: dict[str, Any]) -> None:
+    print("MEAL DETAIL SUMMARY")
+    for index, round_record in enumerate(summary.get("rounds", []), start=1):
+        if not isinstance(round_record, dict):
+            continue
+        print(
+            f"Round {index}: id={round_record.get('id')} · name={round_record.get('name') or '(unnamed)'} "
+            f"· minQuantity={round_record.get('minQuantity')} · maxQuantity={round_record.get('maxQuantity')}"
+        )
+        for choice_index, choice in enumerate(round_record.get("choices", []), start=1):
+            if not isinstance(choice, dict):
+                continue
+            print(
+                f"  [{choice_index}] Name: {choice.get('name') or '(unavailable)'} · Code: {choice.get('code') or '(unavailable)'} "
+                f"· Quantity: {choice.get('quantity')} · isDefault: {choice.get('isDefault')} "
+                f"· modification: {'YES' if choice.get('supportModify') else 'NO'}"
+            )
+
+
+def parse_configuration_selections(rows: list[str]) -> dict[str, dict[str, str]]:
+    selections: dict[str, dict[str, str]] = {}
+    for row in rows:
+        request_key, separator, target = row.partition("=")
+        round_id, colon, product_code = target.partition(":")
+        if not separator or not colon or not request_key or not round_id or not product_code:
+            raise BusinessError("INVALID_CONFIGURATION_SELECTION", "--configuration-selection 必须是 request_key=round_id:product_code。", 400)
+        if request_key in selections:
+            raise BusinessError("INVALID_CONFIGURATION_SELECTION", "同一个 request_key 不能重复传入。", 400)
+        selections[request_key] = {"round_id": round_id, "product_code": product_code}
+    return selections
+
+
 def choose_candidate(
     candidates: list[dict[str, Any]], *, label: str, code_label: str, code_getter: Callable[[dict[str, Any]], str | None],
     specified_code: str | None, input_fn: Callable[[str], str] = input,
@@ -154,6 +187,11 @@ async def main() -> int:
     parser.add_argument("--store-code", help="Exact storeCode, validated against this query-nearby-stores response.")
     parser.add_argument("--meal-query", required=True, help="Exact meal name to find in the live menu.")
     parser.add_argument("--product-code", help="Exact productCode, validated against this query-meals response.")
+    parser.add_argument("--main", default="", help="Requested main component, matched only in official meal-detail rounds.")
+    parser.add_argument("--side", default="", help="Requested side component, matched only in official meal-detail rounds.")
+    parser.add_argument("--drink", default="", help="Requested drink component, matched only in official meal-detail rounds.")
+    parser.add_argument("--customization", action="append", default=[], help="Requested customization, for example 可乐少冰. May be repeated.")
+    parser.add_argument("--configuration-selection", action="append", default=[], help="Manual official choice in request_key=round_id:product_code form. May be repeated.")
     parser.add_argument("--read-only", action="store_true", help="Always stop after calculate-price.")
     parser.add_argument("--debug-snapshot", action="store_true", help="Save redacted read-only MCP responses under .runtime/mcd-readonly-debug.")
     parser.add_argument("--stop-after", choices=("stores", "menu", "detail", "price"), help="Stop safely after a completed read-only stage.")
@@ -169,6 +207,7 @@ async def main() -> int:
     client = McDonaldsMCPClient(settings)
     adapter = McpToolAdapter(client)
     meal_matcher = MealCandidateMatcher(settings)
+    configuration_matcher = RoundChoiceMatcher(settings)
     current_capability = "tools/list"
     try:
         tools = await adapter.refresh_tools()
@@ -247,10 +286,39 @@ async def main() -> int:
         detail = await adapter.call("get_meal_detail", detail_context)
         save_debug_snapshot("meal-detail", detail, args.debug_snapshot)
         print("MEAL DETAIL PASS")
+        summary = meal_detail_summary(detail)
+        save_debug_snapshot("meal-detail-summary", summary, args.debug_snapshot)
+        print_meal_detail_summary(summary)
         if stopped_after(args.stop_after, "detail"):
             return 0
-        # The smoke test deliberately keeps the provider's isDefault=1 choices.
-        resolved = resolve_meal(detail, product_code=product_code, intent={"main": "", "side": "", "drink": "", "customizations": []})
+        configuration = await configuration_matcher.match(
+            detail,
+            product_code=product_code,
+            intent={"main": args.main, "side": args.side, "drink": args.drink, "customizations": args.customization},
+            selections=parse_configuration_selections(args.configuration_selection),
+        )
+        if configuration.decision != "AUTO" or not configuration.resolved_meal:
+            print("NEEDS_CONFIGURATION_CONFIRMATION")
+            for group in configuration.confirmation_candidates:
+                if not isinstance(group, dict):
+                    continue
+                print(f"Request: {group.get('requested_name') or group.get('request_key')}")
+                for choice in group.get("candidates", []):
+                    if isinstance(choice, dict):
+                        print(f"  Round {choice.get('round_id')} · {choice.get('name')} · ProductCode {choice.get('product_code')}")
+            print("READ-ONLY MODE")
+            print("CREATE ORDER SKIPPED: configuration requires an administrator selection")
+            print("PAYMENT: NOT ATTEMPTED")
+            return 0
+        resolved = configuration.resolved_meal
+        print("CONFIGURATION MATCH")
+        for request_key, match_record in configuration.configuration_match.get("requests", {}).items():
+            if isinstance(match_record, dict) and match_record.get("round_id"):
+                print(f"{request_key}: {match_record.get('requested')} → Round {match_record.get('round_id')} → Choice {match_record.get('name')} ({match_record.get('product_code')}) · {match_record.get('method')}")
+        for modification in resolved.modifications:
+            if modification.quantity > 0:
+                print(f"MODIFICATION: {modification.name} → code {modification.code}, key {modification.key}")
+        print("CONFIGURATION RESOLVED")
         frozen_items = resolved.mcp_ready_items()
         price_context = detail_context.with_updates(resolved_mcd_items=frozen_items)
 

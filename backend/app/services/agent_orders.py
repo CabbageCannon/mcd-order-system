@@ -15,12 +15,13 @@ from app.integrations.llm import FACT_KEYS, IntentParserProtocol, build_intent_p
 from app.integrations.mcd_mcp.errors import McpCreateUnknownResultError, McpError
 from app.integrations.mcd_mcp.normalizers import (
     items_snapshot_hash, menu_product_candidates, normalize_price_quote, normalized_discount_type, pickup_take_way_code,
-    provider_product_code, provider_record_code, provider_record_name, provider_store_code, resolve_meal, selected_with_order,
+    provider_product_code, provider_record_code, provider_record_name, provider_store_code, selected_with_order,
 )
 from app.integrations.mcd_mcp.schemas import McdOrderContext, McpClientProtocol
 from app.integrations.mcd_mcp.tools import McpToolAdapter
 from app.models import AgentStatus, BusinessOrder, OrderEvent, ProductVariant, SaleProduct
 from app.services.meal_matcher import MealCandidateMatcher, MealMatchResult
+from app.services.configuration_matcher import ConfigurationMatchResult, RoundChoiceMatcher, meal_detail_summary
 from app.services.orders import product_snapshot
 
 
@@ -67,13 +68,14 @@ def _value(payload: dict[str, Any], *keys: str) -> str | None:
 
 
 class AgentOrderService:
-    def __init__(self, db: Session, client: McpClientProtocol, parser: IntentParserProtocol | None = None, config: Settings = settings, meal_matcher: MealCandidateMatcher | None = None) -> None:
+    def __init__(self, db: Session, client: McpClientProtocol, parser: IntentParserProtocol | None = None, config: Settings = settings, meal_matcher: MealCandidateMatcher | None = None, configuration_matcher: RoundChoiceMatcher | None = None) -> None:
         self.db = db
         self.client = client
         self.tools = McpToolAdapter(client)
         self.parser = parser or build_intent_parser(config)
         self.config = config
         self.meal_matcher = meal_matcher or MealCandidateMatcher(config)
+        self.configuration_matcher = configuration_matcher or RoundChoiceMatcher(config)
 
     def _order(self, order_id: int) -> BusinessOrder:
         order = self.db.get(BusinessOrder, order_id)
@@ -97,9 +99,9 @@ class AgentOrderService:
         self.db.refresh(order)
         return order
 
-    def _error(self, order: BusinessOrder, code: str, message: str) -> None:
+    def _error(self, order: BusinessOrder, code: str, message: str, *, metadata: dict[str, Any] | None = None) -> None:
         if order.agent_status != AgentStatus.ERROR.value:
-            self._set(order, AgentStatus.ERROR, "AGENT_ERROR", message, metadata={"code": code})
+            self._set(order, AgentStatus.ERROR, "AGENT_ERROR", message, metadata={"code": code, **(metadata or {})})
 
     async def _call_tool(self, order: BusinessOrder, capability: str, context: McdOrderContext) -> dict[str, Any]:
         """Make one MCP call while persisting an auditable, bounded Agent step."""
@@ -217,53 +219,105 @@ class AgentOrderService:
                 fields["selected_meal"] = selected
                 order = self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"已自动确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": fields}, metadata={"method": match.method, "confidence": match.confidence, "margin": match.margin})
             meal = order.resolved_items["selected_meal"]
-            product_code = provider_product_code(meal)
-            if not product_code:
-                raise BusinessError("MCP_SCHEMA_CHANGED", "MCP 菜单候选未返回 productCode。", 502)
-            detail_context = store_context.with_updates(product_code=product_code)
-            detail = await self._call_tool(order, "get_meal_detail", detail_context)
-            if selected_with_order(detail) and not self.config.allow_with_order_card_purchase:
-                raise BusinessError("WITH_ORDER_CARD_PURCHASE_DISABLED", "MCP 返回了随单购权益，但 ALLOW_WITH_ORDER_CARD_PURCHASE=false，系统不会自动购买。", 409)
-            resolved_meal = resolve_meal(detail, product_code=product_code, intent=intent)
-            customizations = [
-                {"code": item.code, "name": item.name, "key": item.key, "quantity": item.quantity}
-                for item in resolved_meal.modifications
-            ]
-            mcp_ready_items = resolved_meal.mcp_ready_items()
-            snapshot_hash = items_snapshot_hash(mcp_ready_items)
-            resolved_items = {
-                **(order.resolved_items or {}), "selected_meal": meal, "meal_detail": detail,
-                "product_code": product_code, "customizations": customizations,
-                "resolved_mcd_items": mcp_ready_items, "items_snapshot_hash": snapshot_hash,
-                "takeaway_intent": intent.get("takeaway_type", ""),
-            }
-            order = self._set(order, AgentStatus.CALCULATING_PRICE, "CONFIGURATION_RESOLVED", "套餐组成和个性化要求均已由 MCP 菜单验证。", fields={"resolved_items": resolved_items})
-            price_context = detail_context.with_updates(resolved_mcd_items=mcp_ready_items, customizations=customizations)
-            quote = await self._call_tool(order, "calculate_price", price_context)
-            normalized_quote = normalize_price_quote(quote)
-            take_way_code = pickup_take_way_code(quote, str(intent.get("takeaway_type", "")))
-            self._benefit_guard(order, normalized_quote.provider_discount_type)
-            price = normalized_quote.final_price_cents
-            profit = (order.xianyu_sale_price or 0) - price
-            fields = {
-                "price_quote": {**normalized_quote.as_dict(), "items_snapshot_hash": snapshot_hash},
-                "mcd_calculated_price": price, "expected_profit": profit,
-                "resolved_items": resolved_items,
-            }
-            resolved_items["take_way_code"] = take_way_code
-            order = self._set(order, AgentStatus.CALCULATING_PRICE, "PRICE_CALCULATED", "MCP calculate-price 已返回真实订单价格。", fields=fields)
-            if profit < self.config.min_profit_cents:
-                return self._set(order, AgentStatus.PROFIT_GUARD_BLOCKED, "PROFIT_GUARD_BLOCKED", "利润保护触发，已阻止创建订单。", metadata={"min_profit_cents": self.config.min_profit_cents, "expected_profit": profit})
-            return self._set(order, AgentStatus.AWAITING_CONFIRMATION, "ORDER_PREVIEW_READY", "价格已由 MCP calculate-price 返回，等待管理员确认创建订单。")
+            return await self._resolve_selected_meal(order, intent, store_context, meal)
         except BusinessError as error:
-            self._error(order, error.detail["code"], error.detail["message"])
+            current = self._order(order.id)
+            self._error(current, error.detail["code"], error.detail["message"], metadata=getattr(error, "debug_metadata", None))
             raise
         except McpError as error:
-            self._error(order, error.code, error.message)
+            self._error(self._order(order.id), error.code, error.message)
             raise BusinessError(error.code, error.message, 502) from error
 
     async def _match_meal_candidates(self, menu: list[dict[str, Any]], intent: dict[str, Any]) -> MealMatchResult:
         return await self.meal_matcher.match(str(intent.get("meal_query", "")), menu)
+
+    async def _resolve_selected_meal(self, order: BusinessOrder, intent: dict[str, Any], store_context: McdOrderContext, meal: dict[str, Any]) -> BusinessOrder:
+        """Resolve one already-confirmed menu meal without revisiting query-meals."""
+        product_code = provider_product_code(meal)
+        if not product_code:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "MCP 菜单候选未返回 productCode。", 502)
+        detail_context = store_context.with_updates(product_code=product_code)
+        existing_items = order.resolved_items or {}
+        detail = existing_items.get("meal_detail")
+        if not isinstance(detail, dict):
+            detail = await self._call_tool(order, "get_meal_detail", detail_context)
+            existing_items = {
+                **existing_items,
+                "selected_meal": meal,
+                "product_code": product_code,
+                "meal_detail": detail,
+                "meal_detail_summary": meal_detail_summary(detail),
+                "takeaway_intent": intent.get("takeaway_type", ""),
+            }
+            order = self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_DETAIL_RECEIVED", "已接收 MCP 套餐详情，开始按 round 校验内部配置。", fields={"resolved_items": existing_items})
+        if selected_with_order(detail) and not self.config.allow_with_order_card_purchase:
+            raise BusinessError("WITH_ORDER_CARD_PURCHASE_DISABLED", "MCP 返回了随单购权益，但 ALLOW_WITH_ORDER_CARD_PURCHASE=false，系统不会自动购买。", 409)
+
+        matched: ConfigurationMatchResult = await self.configuration_matcher.match(
+            detail,
+            product_code=product_code,
+            intent=intent,
+            selections=existing_items.get("configuration_selections") if isinstance(existing_items.get("configuration_selections"), dict) else None,
+        )
+        if matched.decision == "CONFIRM":
+            pending_items = {
+                **existing_items,
+                "selected_meal": meal,
+                "product_code": product_code,
+                "meal_detail": detail,
+                "meal_detail_summary": meal_detail_summary(detail),
+                "configuration_match": matched.configuration_match,
+                "configuration_candidates": matched.confirmation_candidates,
+            }
+            return self._set(
+                order,
+                AgentStatus.NEEDS_CONFIGURATION_CONFIRMATION,
+                "CONFIGURATION_NEEDS_CONFIRMATION",
+                "套餐已经确认，但内部 round 选择存在歧义，请管理员确认真实 MCP 选项。",
+                fields={"resolved_items": pending_items},
+            )
+
+        if not matched.resolved_meal:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "套餐配置匹配未返回 MCP-ready items。", 502)
+        resolved_meal = matched.resolved_meal
+        customizations = [
+            {"code": item.code, "name": item.name, "key": item.key, "quantity": item.quantity}
+            for item in resolved_meal.modifications
+        ]
+        mcp_ready_items = resolved_meal.mcp_ready_items()
+        snapshot_hash = items_snapshot_hash(mcp_ready_items)
+        resolved_items = {
+            **existing_items,
+            "selected_meal": meal,
+            "meal_detail": detail,
+            "meal_detail_summary": meal_detail_summary(detail),
+            "product_code": product_code,
+            "configuration_match": matched.configuration_match,
+            "configuration_candidates": [],
+            "customizations": customizations,
+            "resolved_mcd_items": mcp_ready_items,
+            "items_snapshot_hash": snapshot_hash,
+            "takeaway_intent": intent.get("takeaway_type", ""),
+        }
+        order = self._set(order, AgentStatus.CALCULATING_PRICE, "CONFIGURATION_RESOLVED", "套餐组成和个性化要求均已由 MCP round/choice 验证。", fields={"resolved_items": resolved_items})
+        price_context = detail_context.with_updates(resolved_mcd_items=mcp_ready_items, customizations=customizations)
+        quote = await self._call_tool(order, "calculate_price", price_context)
+        normalized_quote = normalize_price_quote(quote)
+        take_way_code = pickup_take_way_code(quote, str(intent.get("takeaway_type", "")))
+        self._benefit_guard(order, normalized_quote.provider_discount_type)
+        price = normalized_quote.final_price_cents
+        profit = (order.xianyu_sale_price or 0) - price
+        resolved_items["take_way_code"] = take_way_code
+        fields = {
+            "price_quote": {**normalized_quote.as_dict(), "items_snapshot_hash": snapshot_hash},
+            "mcd_calculated_price": price,
+            "expected_profit": profit,
+            "resolved_items": resolved_items,
+        }
+        order = self._set(order, AgentStatus.CALCULATING_PRICE, "PRICE_CALCULATED", "MCP calculate-price 已返回真实订单价格。", fields=fields)
+        if profit < self.config.min_profit_cents:
+            return self._set(order, AgentStatus.PROFIT_GUARD_BLOCKED, "PROFIT_GUARD_BLOCKED", "利润保护触发，已阻止创建订单。", metadata={"min_profit_cents": self.config.min_profit_cents, "expected_profit": profit})
+        return self._set(order, AgentStatus.AWAITING_CONFIRMATION, "ORDER_PREVIEW_READY", "价格已由 MCP calculate-price 返回，等待管理员确认创建订单。")
 
     async def select_store(self, order_id: int, candidate_id: str) -> BusinessOrder:
         order = self._order(order_id)
@@ -285,6 +339,54 @@ class AgentOrderService:
         if not selected:
             raise BusinessError("INVALID_MEAL_SELECTION", "所选套餐不在 MCP 返回的候选范围内。", 400)
         self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"管理员确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": {**(order.resolved_items or {}), "selected_meal": selected, "meal_candidates": candidates}})
+        return await self.run(order_id)
+
+    async def select_configuration(self, order_id: int, selections: list[dict[str, str]]) -> BusinessOrder:
+        """Accept only a round/choice pair frozen from this order's MCP detail."""
+        order = self._order(order_id)
+        if order.agent_status != AgentStatus.NEEDS_CONFIGURATION_CONFIRMATION.value:
+            raise BusinessError("INVALID_AGENT_STATE", "当前订单不需要确认套餐内部配置。", 409)
+        resolved_items = order.resolved_items or {}
+        pending = resolved_items.get("configuration_candidates")
+        if not isinstance(pending, list) or not pending:
+            raise BusinessError("MCP_SCHEMA_CHANGED", "订单缺少待确认的套餐 round 候选快照。", 502)
+        accepted: dict[str, dict[str, str]] = {}
+        for selection in selections:
+            if not isinstance(selection, dict):
+                raise BusinessError("INVALID_CONFIGURATION_SELECTION", "配置确认必须是对象列表。", 400)
+            request_key = selection.get("request_key")
+            round_id = selection.get("round_id")
+            product_code = selection.get("product_code")
+            if not all(isinstance(value, str) and value for value in (request_key, round_id, product_code)):
+                raise BusinessError("INVALID_CONFIGURATION_SELECTION", "配置确认缺少 request_key、round_id 或 product_code。", 400)
+            if request_key in accepted:
+                raise BusinessError("INVALID_CONFIGURATION_SELECTION", "同一个配置请求不能重复选择。", 400)
+            snapshot = next((item for item in pending if isinstance(item, dict) and item.get("request_key") == request_key), None)
+            candidates = snapshot.get("candidates") if isinstance(snapshot, dict) else None
+            is_valid = isinstance(candidates, list) and any(
+                isinstance(candidate, dict)
+                and str(candidate.get("round_id")) == round_id
+                and str(candidate.get("product_code")) == product_code
+                for candidate in candidates
+            )
+            if not is_valid:
+                raise BusinessError("INVALID_CONFIGURATION_SELECTION", "所选 round/productCode 不属于此前 query-meal-detail 的合法候选。", 400)
+            accepted[request_key] = {"round_id": round_id, "product_code": product_code}
+        if not accepted:
+            raise BusinessError("INVALID_CONFIGURATION_SELECTION", "至少选择一项套餐内部配置。", 400)
+        existing = resolved_items.get("configuration_selections")
+        persisted = dict(existing) if isinstance(existing, dict) else {}
+        persisted.update(accepted)
+        self._set(
+            order,
+            AgentStatus.RESOLVING_CONFIGURATION,
+            "CONFIGURATION_SELECTION_RESOLVED",
+            "管理员确认了套餐内部 round 选项；将复用当前 meal-detail 快照继续处理。",
+            fields={"resolved_items": {**resolved_items, "configuration_selections": persisted}},
+            metadata={"request_keys": sorted(accepted)},
+        )
+        # This continues from the persisted detail.  It never calls
+        # query-meals or MealCandidateMatcher again.
         return await self.run(order_id)
 
     def override_profit_guard(self, order_id: int, confirmed: bool) -> BusinessOrder:

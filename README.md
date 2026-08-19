@@ -44,6 +44,7 @@ backend/app/
   integrations/mcd_mcp/           Streamable HTTP MCP client、Tool Adapter、错误处理、Fake client
   integrations/llm.py             可选 OpenAI-compatible 意图解析器
   services/agent_orders.py        受限 Agent + 显式工作流 + 利润/创建闸门
+  services/configuration_matcher.py  round-aware 套餐内部配置匹配与确认闸门
   api/agent.py                    仅管理员可访问的 Agent API
   models.py                       保留 BusinessOrder / OrderEvent，并增加 Agent 字段
   providers/                      旧 V0.1 Manual Restaurant/Catalog/Fulfillment（legacy）
@@ -92,6 +93,9 @@ MAX_AGENT_STEPS=20
 MCD_TOOL_TIMEOUT_SECONDS=15
 MCD_READ_RETRY_ATTEMPTS=3
 ALLOW_WITH_ORDER_CARD_PURCHASE=false
+COMPONENT_AUTO_MATCH_MIN_SCORE=0.92
+COMPONENT_AUTO_MATCH_MIN_MARGIN=0.15
+COMPONENT_MATCH_RECALL_LIMIT=12
 ```
 
 `backend/.env` 是唯一的后端配置来源：无论从项目根目录、`backend/` 目录、测试还是一键脚本启动，都会读取此文件；根目录 `.env` 不会被后端加载。真实 `.env` 已由 `.gitignore` 排除；示例文件中的 `MCD_MCP_TOKEN` 与 `LLM_API_KEY` 必须保持为空。
@@ -157,6 +161,8 @@ npm run dev
 
 套餐匹配先对当前 `query-meals` 返回的真实商品名做标准化精确匹配；唯一精确匹配直接选中。其他情况最多召回 `MEAL_MATCH_RECALL_LIMIT`（默认 10）个 MCP 候选给受限 LLM 排序，LLM 只能返回这些候选已有的 `productCode`。仅当置信度达到 `MEAL_AUTO_MATCH_MIN_CONFIDENCE`（默认 0.92）且第一、二名差值达到 `MEAL_AUTO_MATCH_MIN_MARGIN`（默认 0.15）才会自动选择；LLM 不可用、候选不唯一或分数不足时必须由管理员确认。后台会保留并展示 `meal_match` 的方法、置信度和候选来源。
 
+套餐已选定后，`query-meal-detail` 的 `rounds[].choices[]` 会由 round-aware matcher 单独处理：同一客户需求只消费一个符合 `minQuantity/maxQuantity` 的 round 容量，`®`、数量后缀、`汉堡/堡`、`中薯条/中薯` 和杯型前后顺序等展示差异可进行受限标准化；“双层”等语义修饰不会被删除。唯一高置信候选可自动选中；同名商品出现在多个 round、低置信 lexical/LLM 匹配、或必选 round 没有唯一默认项时转入 `NEEDS_CONFIGURATION_CONFIRMATION`，由管理员选择本次 MCP 快照中的 `round_id + product_code`。选项必须属于该 round，前端伪造 code 会被拒绝；确认后会复用已冻结的 meal-detail，不会重新执行菜单套餐匹配。
+
 ## Agent 状态与后台使用
 
 状态机：
@@ -198,6 +204,7 @@ RECEIVED
 - `POST /api/admin/agent/orders`：创建并运行 Agent 订单
 - `GET /api/admin/agent/orders` / `/{id}`：读取 Agent 订单（仅管理员）
 - `POST /{id}/select-store`、`/{id}/select-meal`：确认 MCP 候选
+- `POST /{id}/select-configuration`：确认套餐内部 MCP `round_id + product_code` 候选
 - `POST /{id}/override-profit-guard`：明确覆盖利润保护
 - `POST /{id}/create`：人工确认后创建未支付订单
 - `POST /{id}/query`：支付后查询官方状态与取餐号
@@ -239,10 +246,10 @@ cd backend
 然后只读走通门店、菜单、详情、报价：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "麦金卡四件套" --debug-snapshot
+.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "人气超值四件套随心选" --main "麦辣鸡腿堡" --side "中薯" --drink "中杯可乐" --customization "可乐少冰" --debug-snapshot
 ```
 
-多个门店或套餐候选时脚本会列出 MCP 返回的名称、地址/价格与 Code，并要求输入序号；绝不会自动选择第一项。也可使用 `--store-code` 或 `--product-code`，但脚本会先验证该 Code 位于本次 MCP 候选中。`--stop-after stores|menu|detail|price` 可安全地停止联调；`--debug-snapshot` 才会将脱敏只读响应保存至 `.runtime/mcd-readonly-debug/`。
+多个门店或套餐候选时脚本会列出 MCP 返回的名称、地址/价格与 Code，并要求输入序号；绝不会自动选择第一项。也可使用 `--store-code` 或 `--product-code`，但脚本会先验证该 Code 位于本次 MCP 候选中。它会打印 `MEAL DETAIL SUMMARY`，并在 `--debug-snapshot` 时保存脱敏的 `meal-detail-summary.json`。当套餐内部存在歧义，传入经过核验的 `--configuration-selection request_key=round_id:product_code` 可继续只读算价。`--stop-after stores|menu|detail|price` 可安全地停止联调。
 
 `calculate-price` / `create-order` 的 `items` 使用官方嵌套 DTO：每个商品至少为 `productCode` + `quantity`，特调使用 `modification.values[]` 的 `code/key/quantity`，套餐选项使用 `roundList[].round` 与 `comboItemList[].code/quantity`。响应中的 `productName`、`roundCode`、`roundName` 和内部 `customizations` 不会被发送给 MCP。
 

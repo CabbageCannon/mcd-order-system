@@ -69,6 +69,9 @@ class Settings(BaseSettings):
     meal_auto_match_min_confidence: float = 0.92
     meal_auto_match_min_margin: float = 0.15
     meal_match_recall_limit: int = 10
+    component_auto_match_min_score: float = 0.92
+    component_auto_match_min_margin: float = 0.15
+    component_match_recall_limit: int = 12
 
     @field_validator("admin_password_hash", mode="before")
     @classmethod

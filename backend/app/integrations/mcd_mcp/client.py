@@ -118,17 +118,30 @@ class McDonaldsMCPClient(McpClientProtocol):
         raise McpConnectionError(message)
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
-        """Send a JSON-RPC notification required by the Streamable HTTP lifecycle."""
+        """Send an idempotent JSON-RPC lifecycle notification.
+
+        ``notifications/initialized`` is not an order mutation.  Retrying it
+        protects a read-only MCP session from the same transient transport
+        failures already handled for tools/list and ordinary read tools.
+        """
         payload = {"jsonrpc": "2.0", "method": method, "params": params}
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout) as client:
-                response = await client.post(self._url, headers=self._headers(), json=payload)
-            session_id = response.headers.get("Mcp-Session-Id")
-            if session_id:
-                self._session_id = session_id
-            response.raise_for_status()
-        except (httpx.TransportError, httpx.HTTPStatusError) as error:
-            raise McpConnectionError(_connection_error_message(error, self._token)) from error
+        last_error: Exception | None = None
+        for attempt in range(self._read_retry_attempts):
+            try:
+                async with httpx.AsyncClient(timeout=self._timeout) as client:
+                    response = await client.post(self._url, headers=self._headers(), json=payload)
+                session_id = response.headers.get("Mcp-Session-Id")
+                if session_id:
+                    self._session_id = session_id
+                response.raise_for_status()
+                return
+            except (httpx.TransportError, httpx.HTTPStatusError) as error:
+                last_error = error
+                if isinstance(error, httpx.HTTPStatusError) and error.response.status_code < 500:
+                    break
+                if attempt + 1 < self._read_retry_attempts:
+                    await asyncio.sleep(0.2 * (attempt + 1))
+        raise McpConnectionError(_connection_error_message(last_error, self._token)) from last_error
 
     async def _ensure_initialized(self) -> None:
         if self._initialized:

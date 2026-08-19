@@ -207,3 +207,38 @@ def test_unknown_create_result_can_only_use_provider_order_list_for_manual_recov
     with pytest.raises(HTTPException):
         run(service.create_order(preview.id, True))
     assert run(service.list_recent_provider_orders(preview.id)) == {"orders": []}
+
+
+def test_configuration_confirmation_reuses_the_frozen_detail_without_rerunning_meal_matching(db):
+    detail = {"data": {"rounds": [
+        {"id": "R1", "minQuantity": 1, "maxQuantity": 1, "choices": [{"code": "A1", "name": "麦辣鸡腿堡", "quantity": 1, "isDefault": 1}]},
+        {"id": "R2", "minQuantity": 1, "maxQuantity": 1, "choices": [{"code": "A123", "name": "麦辣鸡腿堡", "quantity": 0, "isDefault": 0}]},
+        {"id": "R3", "minQuantity": 1, "maxQuantity": 1, "choices": [{"code": "FRIES", "name": "中薯", "quantity": 0, "isDefault": 0}]},
+        {"id": "R4", "minQuantity": 1, "maxQuantity": 1, "choices": [{"code": "COKE", "name": "中杯可乐", "quantity": 0, "isDefault": 0, "modification": {"items": [{"values": [
+            {"code": "ICE", "name": "标准冰", "selectedQuantity": 1, "selectedKey": "0-1", "unselectedKey": "0-0", "unselectedQuantity": 0},
+            {"code": "ICE", "name": "少冰", "selectedQuantity": 0, "selectedKey": "1-1", "unselectedKey": "1-0", "unselectedQuantity": 0},
+        ]}]}}]},
+    ]}}
+    fake = FakeMcDonaldsMCPClient(detail=detail)
+    service = make_service(db, fake)
+    order = run(service.run(agent_order(db, service, "AGENT014").id))
+    assert order.agent_status == AgentStatus.NEEDS_CONFIGURATION_CONFIRMATION
+    assert order.resolved_items["configuration_candidates"][0]["request_key"] == "main"
+    assert [tool for tool, _ in fake.calls].count("query-meals") == 1
+    assert [tool for tool, _ in fake.calls].count("query-meal-detail") == 1
+
+    with pytest.raises(HTTPException) as forged:
+        run(service.select_configuration(order.id, [{"request_key": "main", "round_id": "R2", "product_code": "FORGED"}]))
+    assert code(forged.value) == "INVALID_CONFIGURATION_SELECTION"
+
+    completed = run(service.select_configuration(order.id, [{"request_key": "main", "round_id": "R2", "product_code": "A123"}]))
+    assert completed.agent_status == AgentStatus.AWAITING_CONFIRMATION
+    assert completed.resolved_items["configuration_match"]["requests"]["main"]["round_id"] == "R2"
+    assert [tool for tool, _ in fake.calls].count("query-meals") == 1
+    assert [tool for tool, _ in fake.calls].count("query-meal-detail") == 1
+    assert [tool for tool, _ in fake.calls].count("calculate-price") == 1
+    assert fake.create_calls == 0
+
+    with pytest.raises(HTTPException) as wrong_state:
+        run(service.select_configuration(order.id, [{"request_key": "main", "round_id": "R1", "product_code": "A1"}]))
+    assert code(wrong_state.value) == "INVALID_AGENT_STATE"

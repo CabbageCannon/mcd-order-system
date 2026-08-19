@@ -9,7 +9,7 @@ from app.core.security import require_admin
 from app.db.session import get_db
 from app.integrations.mcd_mcp.client import McpRegistry
 from app.models import AgentStatus, BusinessOrder
-from app.schemas import AgentCandidateSelection, AgentCreateConfirmation, AgentOrderCreate, ProfitGuardOverride
+from app.schemas import AgentCandidateSelection, AgentConfigurationSelection, AgentCreateConfirmation, AgentOrderCreate, ProfitGuardOverride
 from app.services.agent_orders import AgentOrderService
 
 router = APIRouter(prefix="/api/admin", tags=["order-agent"])
@@ -65,6 +65,13 @@ async def select_store(order_id: int, body: AgentCandidateSelection, request: Re
 async def select_meal(order_id: int, body: AgentCandidateSelection, request: Request, db: Session = Depends(get_db), _: str = Depends(require_admin)):
     order_service = service(db, request)
     return order_service.admin_payload(await order_service.select_meal(order_id, body.candidate_id))
+
+
+@router.post("/agent/orders/{order_id}/select-configuration")
+async def select_configuration(order_id: int, body: AgentConfigurationSelection, request: Request, db: Session = Depends(get_db), _: str = Depends(require_admin)):
+    order_service = service(db, request)
+    selections = [item.model_dump() for item in body.selections]
+    return order_service.admin_payload(await order_service.select_configuration(order_id, selections))
 
 
 @router.post("/agent/orders/{order_id}/override-profit-guard")

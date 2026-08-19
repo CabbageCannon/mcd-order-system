@@ -8,11 +8,11 @@ import { money } from '../utils/money'
 interface AgentInputValues { xianyu_order_no: string; sale_price_yuan: number; raw_customer_request: string; product_variant_id?: number }
 
 const agentLabel: Record<AgentStatus, string> = {
-  LEGACY: '旧订单', RECEIVED: '已接收', RESOLVING_STORE: '查询门店', NEEDS_STORE_CONFIRMATION: '待确认门店', RESOLVING_MEAL: '查询菜单', NEEDS_MEAL_CONFIRMATION: '待确认套餐', RESOLVING_CONFIGURATION: '校验配置', CALCULATING_PRICE: '计算价格', AWAITING_CONFIRMATION: '待创建确认', PROFIT_GUARD_BLOCKED: '利润保护已阻止', CREATING_ORDER: '正在创建订单', UNKNOWN_CREATE_RESULT: '创建结果未知', AWAITING_PAYMENT: '等待人工支付', PAID: '已支付', FULFILLED: '可取餐', ERROR: '处理失败',
+  LEGACY: '旧订单', RECEIVED: '已接收', RESOLVING_STORE: '查询门店', NEEDS_STORE_CONFIRMATION: '待确认门店', RESOLVING_MEAL: '查询菜单', NEEDS_MEAL_CONFIRMATION: '待确认套餐', RESOLVING_CONFIGURATION: '校验配置', NEEDS_CONFIGURATION_CONFIRMATION: '待确认套餐内部配置', CALCULATING_PRICE: '计算价格', AWAITING_CONFIRMATION: '待创建确认', PROFIT_GUARD_BLOCKED: '利润保护已阻止', CREATING_ORDER: '正在创建订单', UNKNOWN_CREATE_RESULT: '创建结果未知', AWAITING_PAYMENT: '等待人工支付', PAID: '已支付', FULFILLED: '可取餐', ERROR: '处理失败',
 }
 
 const agentColor: Record<AgentStatus, string> = {
-  LEGACY: 'default', RECEIVED: 'blue', RESOLVING_STORE: 'processing', NEEDS_STORE_CONFIRMATION: 'orange', RESOLVING_MEAL: 'processing', NEEDS_MEAL_CONFIRMATION: 'orange', RESOLVING_CONFIGURATION: 'processing', CALCULATING_PRICE: 'processing', AWAITING_CONFIRMATION: 'blue', PROFIT_GUARD_BLOCKED: 'red', CREATING_ORDER: 'processing', UNKNOWN_CREATE_RESULT: 'red', AWAITING_PAYMENT: 'gold', PAID: 'blue', FULFILLED: 'green', ERROR: 'red',
+  LEGACY: 'default', RECEIVED: 'blue', RESOLVING_STORE: 'processing', NEEDS_STORE_CONFIRMATION: 'orange', RESOLVING_MEAL: 'processing', NEEDS_MEAL_CONFIRMATION: 'orange', RESOLVING_CONFIGURATION: 'processing', NEEDS_CONFIGURATION_CONFIRMATION: 'orange', CALCULATING_PRICE: 'processing', AWAITING_CONFIRMATION: 'blue', PROFIT_GUARD_BLOCKED: 'red', CREATING_ORDER: 'processing', UNKNOWN_CREATE_RESULT: 'red', AWAITING_PAYMENT: 'gold', PAID: 'blue', FULFILLED: 'green', ERROR: 'red',
 }
 
 function storeCandidateCode(candidate: Record<string, unknown>): string {
@@ -54,6 +54,7 @@ export function AgentWorkbench() {
   const [working, setWorking] = useState(false)
   const [polling, setPolling] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  const [configurationSelections, setConfigurationSelections] = useState<Record<string, { round_id: string; product_code: string }>>({})
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -84,9 +85,21 @@ export function AgentWorkbench() {
 
   const action = async (path: string, body?: Record<string, unknown>) => {
     if (!active) return
+    const orderId = active.id
     setWorking(true)
-    try { updateActive((await api.post<AgentOrder>(`/api/admin/agent/orders/${active.id}/${path}`, body)).data); setError(null) } catch (cause) { setError(errorMessage(cause)) } finally { setWorking(false) }
+    try {
+      updateActive((await api.post<AgentOrder>(`/api/admin/agent/orders/${orderId}/${path}`, body)).data)
+      setError(null)
+    } catch (cause) {
+      setError(errorMessage(cause))
+      // An action can have persisted a state transition before a later
+      // validation failure. Reconcile only this local order snapshot; this
+      // does not trigger any MCP request or page-wide refresh.
+      try { updateActive((await api.get<AgentOrder>(`/api/admin/agent/orders/${orderId}`)).data) } catch { /* keep the original action error */ }
+    } finally { setWorking(false) }
   }
+
+  useEffect(() => { setConfigurationSelections({}) }, [active?.id, active?.agent_status])
 
   useEffect(() => {
     if (!polling || !active || active.agent_status !== 'AWAITING_PAYMENT') return
@@ -117,6 +130,7 @@ export function AgentWorkbench() {
 
   const storeCandidates = candidates(active?.resolved_store || null, 'candidates')
   const mealCandidates = candidates(active?.resolved_items || null, 'meal_candidates')
+  const configurationCandidates = candidates(active?.resolved_items || null, 'configuration_candidates')
   const mealMatch = (active?.resolved_items?.meal_match && typeof active.resolved_items.meal_match === 'object') ? active.resolved_items.meal_match as Record<string, unknown> : null
   const mealMatchMethod = typeof mealMatch?.method === 'string' ? mealMatch.method : null
   const mealMatchConfidence = typeof mealMatch?.confidence === 'number' ? mealMatch.confidence : null
@@ -140,6 +154,18 @@ export function AgentWorkbench() {
           <Descriptions column={{ xs: 1, sm: 2 }} size="small"><Descriptions.Item label="闲鱼订单">{active.xianyu_order_no}</Descriptions.Item><Descriptions.Item label="匹配 SKU">{active.product_snapshot.display_name}</Descriptions.Item><Descriptions.Item label="门店">{candidateName((active.resolved_store?.selected as Record<string, unknown>) || {}) || '待确认'}</Descriptions.Item><Descriptions.Item label="套餐">{candidateName((active.resolved_items?.selected_meal as Record<string, unknown>) || {}) || '待确认'}</Descriptions.Item>{mealMatchMethod && <Descriptions.Item label="套餐匹配"><Tag color={mealMatchMethod === 'EXACT' ? 'green' : mealMatchMethod === 'LLM' ? 'blue' : 'orange'}>{mealMatchMethod === 'EXACT' ? 'Exact match' : mealMatchMethod === 'LLM' ? `Auto/LLM ${mealMatchConfidence !== null ? Math.round(mealMatchConfidence * 100) + '%' : ''}` : '需要人工确认'}</Tag></Descriptions.Item>}</Descriptions>
           {active.agent_status === 'NEEDS_STORE_CONFIRMATION' && <Card size="small" title="请选择门店"><Space wrap>{storeCandidates.map((item) => <Button key={storeCandidateCode(item)} loading={working} onClick={() => void action('select-store', { candidate_id: storeCandidateCode(item) })}>{candidateName(item)}</Button>)}</Space></Card>}
           {active.agent_status === 'NEEDS_MEAL_CONFIRMATION' && <Card size="small" title="套餐匹配置信度不足，请确认"><Space wrap>{mealCandidates.map((item) => <Button key={mealCandidateCode(item)} loading={working} onClick={() => void action('select-meal', { candidate_id: mealCandidateCode(item) })}>{candidateName(item)}</Button>)}</Space></Card>}
+          {active.agent_status === 'NEEDS_CONFIGURATION_CONFIRMATION' && <Card size="small" title="套餐内部配置待确认"><Space direction="vertical" className="full-width">{configurationCandidates.map((group) => {
+            const requestKey = typeof group.request_key === 'string' ? group.request_key : ''
+            const requestedName = typeof group.requested_name === 'string' ? group.requested_name : ''
+            const options = candidates(group, 'candidates')
+            const selected = configurationSelections[requestKey]
+            return <Card size="small" key={requestKey || JSON.stringify(group)} title={requestedName ? `客户要求：${requestedName}` : `套餐位置：${typeof group.round_id === 'string' ? group.round_id : '必选项'}`}><Space wrap>{options.map((option) => {
+              const roundId = typeof option.round_id === 'string' ? option.round_id : ''
+              const productCode = typeof option.product_code === 'string' ? option.product_code : ''
+              const selectedHere = selected?.round_id === roundId && selected?.product_code === productCode
+              return <Button key={`${roundId}:${productCode}`} type={selectedHere ? 'primary' : 'default'} loading={working} onClick={() => setConfigurationSelections((current) => ({ ...current, [requestKey]: { round_id: roundId, product_code: productCode } }))}>{candidateName(option)} <Typography.Text type="secondary">· Round {roundId}</Typography.Text></Button>
+            })}</Space></Card>
+          })}<Button type="primary" loading={working} disabled={configurationCandidates.some((group) => typeof group.request_key !== 'string' || !configurationSelections[group.request_key])} onClick={() => void action('select-configuration', { selections: Object.entries(configurationSelections).map(([request_key, selection]) => ({ request_key, ...selection })) })}>确认套餐内部配置</Button></Space></Card>}
           {(active.mcd_calculated_price !== null || active.expected_profit !== null) && <Row gutter={[12, 12]}><Col xs={24} sm={8}><Card size="small"><Statistic title="闲鱼售价" value={money(active.xianyu_sale_price)} /></Card></Col><Col xs={24} sm={8}><Card size="small"><Statistic title="麦当劳成本" value={money(active.mcd_calculated_price)} /></Card></Col><Col xs={24} sm={8}><Card size="small"><Statistic title="预计利润" value={money(active.expected_profit)} valueStyle={{ color: profitNegative ? '#cf1322' : '#389e0d' }} /></Card></Col></Row>}
           {active.agent_status === 'PROFIT_GUARD_BLOCKED' && <Alert type="error" showIcon message="利润保护触发，系统已阻止创建订单。" action={<Button danger size="small" loading={working} onClick={openProfitOverride}>强制继续</Button>} />}
           {active.agent_status === 'AWAITING_CONFIRMATION' && <Alert type="success" showIcon message="ORDER PREVIEW 已准备完成。请核对门店、套餐、个性化和价格后创建。" action={<Button type="primary" size="small" loading={working} onClick={openCreateConfirm}>确认创建订单</Button>} />}

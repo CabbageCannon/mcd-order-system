@@ -82,6 +82,16 @@ class AgentCandidateSelection(StrictModel):
     candidate_id: str = Field(min_length=1, max_length=256)
 
 
+class AgentConfigurationSelectionItem(StrictModel):
+    request_key: str = Field(min_length=1, max_length=128)
+    round_id: str = Field(min_length=1, max_length=128)
+    product_code: str = Field(min_length=1, max_length=256)
+
+
+class AgentConfigurationSelection(StrictModel):
+    selections: list[AgentConfigurationSelectionItem] = Field(min_length=1, max_length=20)
+
+
 class ProfitGuardOverride(StrictModel):
     confirm_profit_guard_override: bool = False
 
