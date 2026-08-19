@@ -65,6 +65,7 @@ class Settings(BaseSettings):
     max_agent_steps: int = 20
     mcd_tool_timeout_seconds: float = 15.0
     mcd_read_retry_attempts: int = 3
+    max_order_status_query_attempts: int = 20
     allow_with_order_card_purchase: bool = False
     meal_auto_match_min_confidence: float = 0.92
     meal_auto_match_min_margin: float = 0.15

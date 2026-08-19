@@ -12,7 +12,7 @@ from app.integrations.llm import RuleBasedIntentParser
 from app.integrations.mcd_mcp.fake import FakeMcDonaldsMCPClient
 from app.integrations.mcd_mcp.client import McpRegistry
 from app.integrations.mcd_mcp.errors import McpConnectionError
-from app.models import AgentStatus, ProductVariant
+from app.models import AgentStatus, ProductVariant, SaleProduct
 from app.services.agent_orders import AgentOrderService
 
 
@@ -198,6 +198,129 @@ def test_with_order_card_is_never_auto_purchased(db):
         run(service.run(agent_order(db, service, "AGENT012").id))
     assert code(blocked.value) == "WITH_ORDER_CARD_PURCHASE_DISABLED"
     assert fake.create_calls == 0
+
+
+def test_menu_mcgold_evidence_allows_preview_when_quote_omits_discount_type(db):
+    fake = FakeMcDonaldsMCPClient(
+        menu=[{"productCode": "COMBO_GOLD_A", "name": "麦金卡四件套", "discountType": "麦金卡优惠", "currentPrice": "12", "originalPrice": "16"}],
+        price_response={"data": {"price": 1200, "productPrice": 1200, "originalPrice": 1200, "discount": 0, "takeWayList": [{"code": "DINE_IN", "name": "店内取餐"}]}},
+    )
+    service = make_service(db, fake)
+    order = run(service.run(agent_order(db, service, "AGENT_BENEFIT_MENU").id))
+    assert order.agent_status == AgentStatus.AWAITING_CONFIRMATION
+    evidence = order.price_quote["benefit_evidence"]
+    assert evidence["status"] == "CONFIRMED"
+    assert evidence["source"] == "MENU"
+    assert evidence["quote_discount_type"] is None
+    assert fake.create_calls == 0
+
+
+def test_unknown_benefit_is_not_reported_as_not_applied_and_blocks_preview(db):
+    fake = FakeMcDonaldsMCPClient(
+        menu=[{"productCode": "COMBO_GOLD_A", "name": "麦金卡四件套"}],
+        price_response={"data": {"price": 1200, "productPrice": 1200, "originalPrice": 1200, "discount": 0, "takeWayList": [{"code": "DINE_IN", "name": "店内取餐"}]}},
+    )
+    service = make_service(db, fake)
+    created = agent_order(db, service, "AGENT_BENEFIT_UNKNOWN")
+    with pytest.raises(HTTPException) as blocked:
+        run(service.run(created.id))
+    assert code(blocked.value) == "BENEFIT_UNCONFIRMED"
+    saved = service._order(created.id)
+    assert saved.agent_status == AgentStatus.ERROR
+    assert saved.price_quote["benefit_evidence"]["status"] == "UNKNOWN"
+    assert any(item["event"] == "PRICE_CALCULATED" for item in saved.agent_trace)
+    assert any(item["event"] == "BENEFIT_UNCONFIRMED" for item in saved.agent_trace)
+    assert fake.create_calls == 0
+
+
+def test_with_order_mcgold_is_not_treated_as_existing_mcgold(db):
+    fake = FakeMcDonaldsMCPClient(
+        menu=[{"productCode": "COMBO_GOLD_A", "name": "麦金卡四件套", "discountType": "随单购麦金卡优惠", "currentPrice": "28", "originalPrice": "52"}],
+        price_response={"data": {"price": 5200, "productPrice": 5200, "originalPrice": 5200, "discount": 0, "takeWayList": [{"code": "DINE_IN", "name": "店内取餐"}]}},
+    )
+    service = make_service(db, fake)
+    created = agent_order(db, service, "AGENT_BENEFIT_WITH_ORDER")
+    with pytest.raises(HTTPException) as blocked:
+        run(service.run(created.id))
+    assert code(blocked.value) == "BENEFIT_NOT_APPLIED"
+    evidence = service._order(created.id).price_quote["benefit_evidence"]
+    assert evidence["normalized_menu_discount_type"] == "WITH_ORDER_MCGOLD"
+    assert evidence["status"] == "NOT_APPLIED"
+    assert fake.create_calls == 0
+
+
+def test_sku_without_benefit_requirement_skips_benefit_guard(db):
+    product = db.get(SaleProduct, 1)
+    assert product
+    product.benefit_type = ""
+    db.commit()
+    fake = FakeMcDonaldsMCPClient(
+        price_response={"data": {"price": 1200, "productPrice": 1200, "originalPrice": 1200, "discount": 0, "takeWayList": [{"code": "DINE_IN", "name": "店内取餐"}]}},
+    )
+    service = make_service(db, fake)
+    order = run(service.run(agent_order(db, service, "AGENT_NO_BENEFIT").id))
+    assert order.agent_status == AgentStatus.AWAITING_CONFIRMATION
+    assert order.price_quote["benefit_evidence"]["status"] == "NOT_REQUIRED"
+    assert fake.create_calls == 0
+
+
+def test_created_order_nested_amount_matches_quote_and_enters_payment(db):
+    fake = FakeMcDonaldsMCPClient()
+    service = make_service(db, fake)
+    preview = run(service.run(agent_order(db, service, "AGENT_CREATED_MATCH").id))
+    created = run(service.create_order(preview.id, True))
+    assert created.agent_status == AgentStatus.AWAITING_PAYMENT
+    assert created.mcd_order_id == "TEST123"
+    assert created.mcd_pay_id == "PAY123"
+    assert created.price_quote["created_order_evidence"]["real_total_amount_cents"] == 1200
+    assert any(item["event"] == "CREATED_PRICE_VALIDATED" for item in created.agent_trace)
+    assert fake.create_calls == 1
+
+
+def test_created_price_mismatch_requires_manual_payment_review(db):
+    fake = FakeMcDonaldsMCPClient(create_response={"data": {
+        "orderId": "TEST123", "payId": "PAY123", "payH5Url": "https://example.test/private",
+        "orderDetail": {"totalAmount": "30", "realTotalAmount": "30", "totalDiscountAmount": "0", "productPrice": "30"},
+    }})
+    service = make_service(db, fake)
+    preview = run(service.run(agent_order(db, service, "AGENT_CREATED_MISMATCH").id))
+    created = run(service.create_order(preview.id, True))
+    assert created.agent_status == AgentStatus.PAYMENT_REVIEW_REQUIRED
+    assert created.mcd_order_id == "TEST123"
+    assert created.price_quote["created_order_evidence"]["real_total_amount_cents"] == 3000
+    assert fake.create_calls == 1
+
+
+def test_known_order_without_payment_link_is_not_unknown_or_retried(db):
+    fake = FakeMcDonaldsMCPClient(create_response={"data": {
+        "orderId": "TEST123", "payId": "PAY123",
+        "orderDetail": {"totalAmount": "12", "realTotalAmount": "12", "totalDiscountAmount": "0", "productPrice": "12"},
+    }})
+    service = make_service(db, fake)
+    preview = run(service.run(agent_order(db, service, "AGENT_CREATED_NO_LINK").id))
+    created = run(service.create_order(preview.id, True))
+    assert created.agent_status == AgentStatus.PAYMENT_REVIEW_REQUIRED
+    assert created.mcd_order_id == "TEST123"
+    assert created.agent_status != AgentStatus.UNKNOWN_CREATE_RESULT
+    assert fake.create_calls == 1
+
+
+def test_nested_query_status_mapping_and_post_create_queries_ignore_resolution_limit(db):
+    fake = FakeMcDonaldsMCPClient()
+    service = make_service(db, fake, max_agent_steps=5)
+    preview = run(service.run(agent_order(db, service, "AGENT_QUERY_NESTED").id))
+    created = run(service.create_order(preview.id, True))
+    fake.query_response = {"data": {"orderId": "TEST123", "orderStatus": "待支付", "status": "10", "realTotalAmount": "12", "totalDiscountAmount": "0", "productPrice": "12", "pickupCode": ""}}
+    waiting = run(service.query_order(created.id))
+    assert waiting.agent_status == AgentStatus.AWAITING_PAYMENT
+    fake.query_response = {"data": {"orderId": "TEST123", "orderStatus": "已支付", "status": "20", "realTotalAmount": "12", "totalDiscountAmount": "0", "productPrice": "12", "pickupCode": ""}}
+    paid = run(service.query_order(created.id))
+    assert paid.agent_status == AgentStatus.PAID
+    fake.query_response = {"data": {"orderId": "TEST123", "orderStatus": "待取餐", "status": "30", "realTotalAmount": "12", "totalDiscountAmount": "0", "productPrice": "12", "pickupCode": "A037"}}
+    fulfilled = run(service.query_order(created.id))
+    assert fulfilled.agent_status == AgentStatus.FULFILLED
+    assert fulfilled.pickup_code == "A037"
+    assert fake.create_calls == 1
 
 
 def test_unknown_create_result_can_only_use_provider_order_list_for_manual_recovery(db):

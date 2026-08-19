@@ -4,7 +4,8 @@ import pytest
 
 from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.normalizers import (
-    ResolvedMeal, items_snapshot_hash, menu_product_candidates, normalize_price_quote, pickup_take_way_code, provider_product_code,
+    ResolvedMeal, build_benefit_evidence, items_snapshot_hash, menu_product_candidates, normalize_price_quote,
+    normalize_created_order, normalize_provider_order, normalized_discount_type, pickup_take_way_code, provider_product_code,
     provider_record_name, provider_store_code, resolve_meal, validate_mcp_ready_items,
 )
 
@@ -43,6 +44,56 @@ def test_price_normalizer_supports_live_documented_cent_field_names():
     assert quote.original_price_cents == 5200
     assert quote.product_price_cents == 5200
     assert quote.discount_cents == 0
+
+
+def test_benefit_evidence_confirms_menu_mcgold_when_quote_has_no_type():
+    quote = normalize_price_quote({"data": {"price": 1200, "productPrice": 1200, "originalPrice": 1200, "discount": 0}})
+    evidence = build_benefit_evidence(
+        expected="MCGOLD",
+        selected_meal={"discountType": "麦金卡优惠", "currentPrice": "12", "originalPrice": "16"},
+        quote=quote,
+    )
+    assert evidence.status == "CONFIRMED"
+    assert evidence.source == "MENU"
+    assert evidence.normalized_menu_discount_type == "MCGOLD"
+    assert evidence.normalized_quote_discount_type == "UNKNOWN"
+
+
+def test_benefit_evidence_confirms_quote_when_menu_has_no_type():
+    quote = normalize_price_quote({"data": {"price": 1200, "productPrice": 1200, "originalPrice": 1200, "discount": 0, "discountType": "麦金卡优惠"}})
+    evidence = build_benefit_evidence(expected="MCGOLD", selected_meal={}, quote=quote)
+    assert evidence.status == "CONFIRMED"
+    assert evidence.source == "QUOTE"
+
+
+def test_discount_type_distinguishes_existing_and_with_order_benefits():
+    assert normalized_discount_type("麦金卡优惠") == "MCGOLD"
+    assert normalized_discount_type("早餐卡优惠") == "BREAKFAST_CARD"
+    assert normalized_discount_type("促销优惠") == "PROMOTION"
+    assert normalized_discount_type("随单购麦金卡优惠") == "WITH_ORDER_MCGOLD"
+    assert normalized_discount_type("随单购早餐卡优惠") == "WITH_ORDER_BREAKFAST_CARD"
+
+
+def test_created_order_normalizer_uses_nested_data_and_converts_yuan_to_cents():
+    created = normalize_created_order({"data": {
+        "orderId": "OID", "payId": "PID", "payH5Url": "https://payment.example.test/private",
+        "orderDetail": {"orderId": "OID", "orderStatus": "待支付", "status": "10", "totalAmount": "52", "realTotalAmount": "28", "totalDiscountAmount": "24", "productPrice": "52", "couponList": [{"couponName": "超值4件套", "discountAmount": "24"}]},
+    }})
+    assert created.order_id == "OID"
+    assert created.pay_id == "PID"
+    assert created.real_total_amount_cents == 2800
+    assert created.total_amount_cents == 5200
+    assert created.discount_amount_cents == 2400
+    assert created.coupon_names == ["超值4件套"]
+
+
+def test_provider_order_normalizer_uses_nested_data_and_converts_yuan_to_cents():
+    provider = normalize_provider_order({"data": {"orderId": "OID", "orderStatus": "待支付", "status": "10", "totalAmount": "52", "realTotalAmount": "28", "totalDiscountAmount": "24", "productPrice": "52", "pickupCode": "A123", "couponList": [{"couponName": "超值4件套"}]}})
+    assert provider.order_id == "OID"
+    assert provider.provider_status_code == "10"
+    assert provider.provider_status_label == "待支付"
+    assert provider.real_total_amount_cents == 2800
+    assert provider.pickup_code == "A123"
 
 
 def test_pickup_take_way_code_is_taken_from_calculate_price_response():

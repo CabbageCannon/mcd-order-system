@@ -12,7 +12,7 @@ class FakeMcDonaldsMCPClient:
 
     is_live = False
 
-    def __init__(self, *, stores: list[dict[str, Any]] | None = None, menu: list[dict[str, Any]] | None = None, detail: dict[str, Any] | None = None, price_cents: int = 1200, create_timeout: bool = False) -> None:
+    def __init__(self, *, stores: list[dict[str, Any]] | None = None, menu: list[dict[str, Any]] | None = None, detail: dict[str, Any] | None = None, price_cents: int = 1200, price_response: dict[str, Any] | None = None, create_response: dict[str, Any] | None = None, create_timeout: bool = False) -> None:
         self.stores = stores or [{"storeCode": "STORE_WUSHAN", "name": "麦当劳五山店", "address": "广州五山路"}]
         self.menu = menu or [{"productCode": "COMBO_GOLD_A", "name": "麦金卡四件套", "displayName": "麦金卡四件套"}]
         self.detail = detail or {
@@ -30,6 +30,8 @@ class FakeMcDonaldsMCPClient:
             }],
         }
         self.price_cents = price_cents
+        self.price_response = price_response
+        self.create_response = create_response
         self.create_timeout = create_timeout
         self.create_calls = 0
         self.calls: list[tuple[str, dict[str, Any]]] = []
@@ -59,13 +61,17 @@ class FakeMcDonaldsMCPClient:
             return deepcopy(self.detail)
         if tool_name == "calculate-price":
             _validate_request_items(arguments)
+            if self.price_response is not None:
+                return deepcopy(self.price_response)
             return {"data": {"totalCents": self.price_cents, "itemCents": self.price_cents, "discountCents": 0, "discountType": "MCGOLD", "takeWayList": [{"code": "DINE_IN", "name": "店内取餐"}]}}
         if tool_name == "create-order":
             _validate_request_items(arguments)
             self.create_calls += 1
             if self.create_timeout:
                 raise McpCreateUnknownResultError("Fake create-order timed out.")
-            return {"orderId": "TEST123", "payId": "PAY123", "payH5Url": "https://example.test/pay/TEST123"}
+            if self.create_response is not None:
+                return deepcopy(self.create_response)
+            return {"data": {"orderId": "TEST123", "payId": "PAY123", "payH5Url": "https://example.test/pay/TEST123", "orderDetail": {"orderId": "TEST123", "orderStatus": "待支付", "status": "10", "totalAmount": "12", "realTotalAmount": "12", "totalDiscountAmount": "0", "productPrice": "12", "couponList": []}}}
         if tool_name == "query-order":
             return deepcopy(self.query_response)
         if tool_name == "order-list":

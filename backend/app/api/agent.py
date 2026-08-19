@@ -24,7 +24,20 @@ def service(db: Session, request: Request) -> AgentOrderService:
 
 
 @router.get("/mcp/status")
-async def mcp_status(request: Request, _: str = Depends(require_admin)):
+def mcp_status(request: Request, _: str = Depends(require_admin)):
+    """Return cached startup/manual-refresh health without creating an MCP session."""
+    health = registry(request).health
+    return {
+        "connected": health.connected,
+        "error": health.error,
+        "checked_at": health.checked_at,
+        "tools": [{"name": tool.name, "description": tool.description} for tool in health.tools],
+    }
+
+
+@router.post("/mcp/refresh")
+async def refresh_mcp_status(request: Request, _: str = Depends(require_admin)):
+    """Explicit administrator action; this is the only HTTP health refresh."""
     health = await registry(request).refresh_health()
     return {
         "connected": health.connected,

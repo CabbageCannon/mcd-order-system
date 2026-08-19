@@ -110,3 +110,32 @@ def test_verify_admin_password_raises_only_for_malformed_configured_hash():
     malformed = make_settings(password_hash='b"$2b$12$not-a-real-hash"')
     with pytest.raises(AdminPasswordHashFormatError):
         security.verify_admin_password("anything", malformed)
+
+
+def test_mcp_status_is_cached_and_refresh_is_explicit(db, monkeypatch):
+    class CountingClient(FakeMcDonaldsMCPClient):
+        def __init__(self):
+            super().__init__()
+            self.list_calls = 0
+
+        async def list_tools(self):
+            self.list_calls += 1
+            return await super().list_tools()
+
+    config = make_settings()
+    client_impl = CountingClient()
+    monkeypatch.setattr(admin, "settings", config)
+    monkeypatch.setattr(security, "settings", config)
+    monkeypatch.setattr(main_module, "build_mcp_registry", lambda: McpRegistry(client_impl))
+    app.dependency_overrides[get_db] = lambda: db
+    try:
+        with TestClient(app) as client:
+            token = login(client, "owner", "fallback-password").json()["access_token"]
+            headers = {"Authorization": f"Bearer {token}"}
+            assert client_impl.list_calls == 1  # lifespan refresh
+            assert client.get("/api/admin/mcp/status", headers=headers).status_code == 200
+            assert client_impl.list_calls == 1
+            assert client.post("/api/admin/mcp/refresh", headers=headers).status_code == 200
+            assert client_impl.list_calls == 2
+    finally:
+        app.dependency_overrides.clear()

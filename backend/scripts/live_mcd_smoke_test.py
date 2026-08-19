@@ -20,7 +20,7 @@ from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.client import McDonaldsMCPClient
 from app.integrations.mcd_mcp.errors import McpError
 from app.integrations.mcd_mcp.normalizers import (
-    CandidateSelectionError, items_snapshot_hash, menu_product_candidates, normalize_price_quote, pickup_take_way_code,
+    CandidateSelectionError, build_benefit_evidence, items_snapshot_hash, menu_product_candidates, normalize_price_quote, pickup_take_way_code,
     provider_address, provider_distance, provider_product_code, provider_record_name, provider_store_code,
     select_provider_candidate, string_value,
 )
@@ -117,6 +117,27 @@ def print_take_way_options(payload: dict[str, Any]) -> None:
         print("TAKEWAY OPTIONS FROM MCP: " + ", ".join(rendered))
 
 
+def print_benefit_evidence(meal: dict[str, Any], evidence: dict[str, Any]) -> None:
+    """Print only MCP menu/quote benefit facts; no account or credential data."""
+    print("BENEFIT EVIDENCE")
+    print(f"Expected: {evidence.get('expected') or '(not required)'}")
+    print("Selected meal:")
+    print(f"  name: {provider_record_name(meal) or '(unavailable)'}")
+    print(f"  productCode: {provider_product_code(meal) or '(unavailable)'}")
+    print(f"  discountType: {evidence.get('menu_discount_type') or '(unavailable)'}")
+    print(f"  currentPrice: {evidence.get('menu_current_price') if evidence.get('menu_current_price') is not None else '(unavailable)'}")
+    print(f"  originalPrice: {evidence.get('menu_original_price') if evidence.get('menu_original_price') is not None else '(unavailable)'}")
+    print("calculate-price:")
+    print(f"  price (cents): {evidence.get('quote_final_price_cents')}")
+    print(f"  productPrice (cents): {evidence.get('quote_product_price_cents')}")
+    print(f"  originalPrice (cents): {evidence.get('quote_original_price_cents')}")
+    print(f"  discount (cents): {evidence.get('quote_discount_cents')}")
+    print(f"  discountType: {evidence.get('quote_discount_type') or '(unavailable)'}")
+    print(f"  benefitType: {evidence.get('quote_benefit_type') or '(unavailable)'}")
+    print(f"Status: {evidence.get('status')}")
+    print(f"Source: {evidence.get('source')}")
+
+
 def print_meal_detail_summary(summary: dict[str, Any]) -> None:
     print("MEAL DETAIL SUMMARY")
     for index, round_record in enumerate(summary.get("rounds", []), start=1):
@@ -191,6 +212,7 @@ async def main() -> int:
     parser.add_argument("--side", default="", help="Requested side component, matched only in official meal-detail rounds.")
     parser.add_argument("--drink", default="", help="Requested drink component, matched only in official meal-detail rounds.")
     parser.add_argument("--customization", action="append", default=[], help="Requested customization, for example 可乐少冰. May be repeated.")
+    parser.add_argument("--expected-benefit", choices=("MCGOLD", "BREAKFAST_CARD"), default="", help="Optional local SKU benefit requirement, used only to print MCP evidence.")
     parser.add_argument("--configuration-selection", action="append", default=[], help="Manual official choice in request_key=round_id:product_code form. May be repeated.")
     parser.add_argument("--read-only", action="store_true", help="Always stop after calculate-price.")
     parser.add_argument("--debug-snapshot", action="store_true", help="Save redacted read-only MCP responses under .runtime/mcd-readonly-debug.")
@@ -333,6 +355,8 @@ async def main() -> int:
         quote = {**normalized_quote.as_dict(), "items_snapshot_hash": items_snapshot_hash(frozen_items)}
         print(f"Calculated price: ¥{normalized_quote.final_price_cents / 100:.2f}")
         print_take_way_options(price_result)
+        evidence = build_benefit_evidence(expected=args.expected_benefit, selected_meal=meal, quote=normalized_quote)
+        print_benefit_evidence(meal, evidence.as_dict())
     except (McpError, BusinessError) as error:
         detail = getattr(error, "detail", {})
         code = getattr(error, "code", detail.get("code", "MCP_ERROR"))

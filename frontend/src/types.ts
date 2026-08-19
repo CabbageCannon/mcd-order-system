@@ -76,7 +76,7 @@ export interface Dashboard { today_orders: number; today_fulfilled: number; pend
 export interface AvailabilitySetting { variant_id: number; is_available: boolean; unavailable_reason: string; missing_items: string[] }
 export interface AdminCustomizationGroup extends CustomizationGroup { id: number; store_code: string; variant_id: number; is_active: boolean }
 
-export type AgentStatus = 'LEGACY' | 'RECEIVED' | 'RESOLVING_STORE' | 'NEEDS_STORE_CONFIRMATION' | 'RESOLVING_MEAL' | 'NEEDS_MEAL_CONFIRMATION' | 'RESOLVING_CONFIGURATION' | 'NEEDS_CONFIGURATION_CONFIRMATION' | 'CALCULATING_PRICE' | 'AWAITING_CONFIRMATION' | 'PROFIT_GUARD_BLOCKED' | 'CREATING_ORDER' | 'UNKNOWN_CREATE_RESULT' | 'AWAITING_PAYMENT' | 'PAID' | 'FULFILLED' | 'ERROR'
+export type AgentStatus = 'LEGACY' | 'RECEIVED' | 'RESOLVING_STORE' | 'NEEDS_STORE_CONFIRMATION' | 'RESOLVING_MEAL' | 'NEEDS_MEAL_CONFIRMATION' | 'RESOLVING_CONFIGURATION' | 'NEEDS_CONFIGURATION_CONFIRMATION' | 'CALCULATING_PRICE' | 'AWAITING_CONFIRMATION' | 'PROFIT_GUARD_BLOCKED' | 'CREATING_ORDER' | 'UNKNOWN_CREATE_RESULT' | 'PAYMENT_REVIEW_REQUIRED' | 'AWAITING_PAYMENT' | 'PAID' | 'PREPARING' | 'FULFILLED' | 'ERROR'
 export interface McpStatus { connected: boolean; error: string | null; checked_at: string | null; tools: { name: string; description: string }[] }
 export interface AgentOrder {
   id: number; xianyu_order_no: string; agent_status: AgentStatus; raw_customer_request: string

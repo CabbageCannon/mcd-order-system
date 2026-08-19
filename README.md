@@ -246,10 +246,10 @@ cd backend
 然后只读走通门店、菜单、详情、报价：
 
 ```powershell
-.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "人气超值四件套随心选" --main "麦辣鸡腿堡" --side "中薯" --drink "中杯可乐" --customization "可乐少冰" --debug-snapshot
+.\.venv\Scripts\python.exe scripts\live_mcd_smoke_test.py --read-only --city "广州市" --store-query "五山" --meal-query "人气超值四件套随心选" --main "麦辣鸡腿堡" --side "中薯" --drink "中杯可乐" --customization "可乐少冰" --expected-benefit MCGOLD --debug-snapshot
 ```
 
-多个门店或套餐候选时脚本会列出 MCP 返回的名称、地址/价格与 Code，并要求输入序号；绝不会自动选择第一项。也可使用 `--store-code` 或 `--product-code`，但脚本会先验证该 Code 位于本次 MCP 候选中。它会打印 `MEAL DETAIL SUMMARY`，并在 `--debug-snapshot` 时保存脱敏的 `meal-detail-summary.json`。当套餐内部存在歧义，传入经过核验的 `--configuration-selection request_key=round_id:product_code` 可继续只读算价。`--stop-after stores|menu|detail|price` 可安全地停止联调。
+多个门店或套餐候选时脚本会列出 MCP 返回的名称、地址/价格与 Code，并要求输入序号；绝不会自动选择第一项。也可使用 `--store-code` 或 `--product-code`，但脚本会先验证该 Code 位于本次 MCP 候选中。它会打印 `MEAL DETAIL SUMMARY`，并在 `--debug-snapshot` 时保存脱敏的 `meal-detail-summary.json`。当套餐内部存在歧义，传入经过核验的 `--configuration-selection request_key=round_id:product_code` 可继续只读算价。传入本地 SKU 所需的 `--expected-benefit MCGOLD|BREAKFAST_CARD` 会额外打印脱敏 `BENEFIT EVIDENCE`；它只使用当前 MCP 菜单与报价事实，严格区分已有权益与“随单购”。`--stop-after stores|menu|detail|price` 可安全地停止联调。
 
 `calculate-price` / `create-order` 的 `items` 使用官方嵌套 DTO：每个商品至少为 `productCode` + `quantity`，特调使用 `modification.values[]` 的 `code/key/quantity`，套餐选项使用 `roundList[].round` 与 `comboItemList[].code/quantity`。响应中的 `productName`、`roundCode`、`roundName` 和内部 `customizations` 不会被发送给 MCP。
 

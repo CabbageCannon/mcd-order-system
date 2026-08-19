@@ -12,6 +12,7 @@ import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Iterable
 
 from app.core.errors import BusinessError
@@ -486,10 +487,132 @@ class NormalizedPriceQuote:
     discount_cents: int
     final_price_cents: int
     provider_discount_type: str | None
+    provider_benefit_type: str | None
     raw: dict[str, Any]
 
     def as_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def yuan_to_cents(value: Any, *, field_name: str) -> int | None:
+    """Convert real provider order amounts, documented by live snapshots as yuan.
+
+    calculate-price is intentionally *not* routed through this helper: its
+    official fields are already cents.  Decimal prevents a floating-point
+    amount such as 28.00 from becoming 2799 or 2801 cents.
+    """
+    if value is None or isinstance(value, bool):
+        return None
+    if not isinstance(value, (str, int, float, Decimal)):
+        raise BusinessError("MCP_ORDER_SCHEMA_CHANGED", f"{field_name} 必须是以元表示的金额。", 502)
+    try:
+        amount = Decimal(str(value))
+    except (InvalidOperation, ValueError) as error:
+        raise BusinessError("MCP_ORDER_SCHEMA_CHANGED", f"{field_name} 不是合法金额。", 502) from error
+    if not amount.is_finite() or amount < 0:
+        raise BusinessError("MCP_ORDER_SCHEMA_CHANGED", f"{field_name} 必须是非负金额。", 502)
+    cents = (amount * Decimal("100")).quantize(Decimal("1"), rounding=ROUND_HALF_UP)
+    if cents != amount * Decimal("100"):
+        raise BusinessError("MCP_ORDER_SCHEMA_CHANGED", f"{field_name} 的精度超过分。", 502)
+    return int(cents)
+
+
+def _response_data(payload: dict[str, Any]) -> dict[str, Any]:
+    data = payload.get("data")
+    return data if isinstance(data, dict) else payload
+
+
+def _coupon_names(record: dict[str, Any]) -> list[str]:
+    coupons = record.get("couponList") or record.get("coupon_list")
+    if not isinstance(coupons, list):
+        return []
+    return [name for item in coupons if isinstance(item, dict) and (name := string_value(item, "couponName", "coupon_name", "name"))]
+
+
+@dataclass(frozen=True)
+class NormalizedCreatedOrder:
+    """Strictly normalized create-order response from the live `data` shape."""
+
+    order_id: str | None
+    pay_id: str | None
+    pay_h5_url: str | None
+    total_amount_cents: int | None
+    real_total_amount_cents: int | None
+    discount_amount_cents: int | None
+    product_price_cents: int | None
+    coupon_names: list[str]
+    provider_status: str | None
+    pickup_code: str | None
+    raw: dict[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class NormalizedProviderOrder:
+    """Strictly normalized query-order response from the live `data` shape."""
+
+    order_id: str | None
+    provider_status_code: str | None
+    provider_status_label: str | None
+    total_amount_cents: int | None
+    real_total_amount_cents: int | None
+    discount_amount_cents: int | None
+    product_price_cents: int | None
+    coupon_names: list[str]
+    pickup_code: str | None
+    raw: dict[str, Any]
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _normalize_order_amounts(record: dict[str, Any]) -> tuple[int | None, int | None, int | None, int | None]:
+    return (
+        yuan_to_cents(record.get("totalAmount"), field_name="totalAmount"),
+        yuan_to_cents(record.get("realTotalAmount"), field_name="realTotalAmount"),
+        yuan_to_cents(record.get("totalDiscountAmount"), field_name="totalDiscountAmount"),
+        yuan_to_cents(record.get("productPrice"), field_name="productPrice"),
+    )
+
+
+def normalize_created_order(payload: dict[str, Any]) -> NormalizedCreatedOrder:
+    """Read only documented paths: data plus data.orderDetail from live MCP."""
+    data = _response_data(payload)
+    detail = data.get("orderDetail") if isinstance(data.get("orderDetail"), dict) else data
+    total, real_total, discount, product = _normalize_order_amounts(detail)
+    return NormalizedCreatedOrder(
+        order_id=string_value(data, "orderId", "order_id") or string_value(detail, "orderId", "order_id"),
+        pay_id=string_value(data, "payId", "pay_id") or string_value(detail, "payId", "pay_id"),
+        pay_h5_url=string_value(data, "payH5Url", "pay_h5_url"),
+        total_amount_cents=total,
+        real_total_amount_cents=real_total,
+        discount_amount_cents=discount,
+        product_price_cents=product,
+        coupon_names=_coupon_names(detail),
+        provider_status=string_value(detail, "orderStatus", "order_status") or string_value(detail, "status"),
+        pickup_code=string_value(detail, "pickupCode", "pickup_code"),
+        raw=payload,
+    )
+
+
+def normalize_provider_order(payload: dict[str, Any]) -> NormalizedProviderOrder:
+    """Read query-order fields from the observed data object, never by global search."""
+    data = _response_data(payload)
+    total, real_total, discount, product = _normalize_order_amounts(data)
+    return NormalizedProviderOrder(
+        order_id=string_value(data, "orderId", "order_id"),
+        provider_status_code=string_value(data, "status", "statusCode", "status_code"),
+        provider_status_label=string_value(data, "orderStatus", "order_status"),
+        total_amount_cents=total,
+        real_total_amount_cents=real_total,
+        discount_amount_cents=discount,
+        product_price_cents=product,
+        coupon_names=_coupon_names(data),
+        pickup_code=string_value(data, "pickupCode", "pickup_code"),
+        raw=payload,
+    )
 
 
 def _integer(payload: dict[str, Any], keys: tuple[str, ...]) -> int | None:
@@ -501,9 +624,9 @@ def _integer(payload: dict[str, Any], keys: tuple[str, ...]) -> int | None:
     return None
 
 
-def _discount_type(payload: dict[str, Any]) -> str | None:
+def _provider_type(payload: dict[str, Any], *keys: str) -> str | None:
     for record in walk_records(payload):
-        value = string_value(record, "discountType", "discount_type", "benefitType", "benefit_type")
+        value = string_value(record, *keys)
         if value:
             return value
     return None
@@ -524,7 +647,8 @@ def normalize_price_quote(payload: dict[str, Any]) -> NormalizedPriceQuote:
         delivery_price_cents=_integer(payload, ("deliveryCents", "delivery_cents", "deliveryPriceCents", "delivery_price_cents", "deliveryPrice")),
         discount_cents=_integer(payload, ("discountCents", "discount_cents", "discount")) or 0,
         final_price_cents=final_price,
-        provider_discount_type=_discount_type(payload),
+        provider_discount_type=_provider_type(payload, "discountType", "discount_type"),
+        provider_benefit_type=_provider_type(payload, "benefitType", "benefit_type"),
         raw=payload,
     )
 
@@ -553,6 +677,12 @@ def pickup_take_way_code(payload: dict[str, Any], requested_takeaway: str = "") 
 
 def normalized_discount_type(value: str | None) -> str:
     text = normalized_text(value or "")
+    # These are distinct provider facts: a card bought together with the
+    # order is not evidence that the account already applied that card.
+    if ("withorder" in text or "随单购" in text or "随单" in text) and ("mcgold" in text or "麦金卡" in text):
+        return "WITH_ORDER_MCGOLD"
+    if ("withorder" in text or "随单购" in text or "随单" in text) and ("breakfast" in text or "早餐卡" in text):
+        return "WITH_ORDER_BREAKFAST_CARD"
     if "mcgold" in text or "麦金卡" in text:
         return "MCGOLD"
     if "breakfast" in text or "早餐卡" in text:
@@ -562,6 +692,95 @@ def normalized_discount_type(value: str | None) -> str:
     if "withorder" in text or "随单" in text:
         return "WITH_ORDER"
     return "UNKNOWN"
+
+
+def _raw_value(record: dict[str, Any], *keys: str) -> str | int | float | None:
+    for key in keys:
+        value = record.get(key)
+        if isinstance(value, (str, int, float)):
+            return value
+    return None
+
+
+@dataclass(frozen=True)
+class BenefitEvidence:
+    """Safe, MCP-derived evidence used to validate a SKU-specific benefit.
+
+    Menu amounts deliberately retain their provider representation: unlike
+    calculate-price, query-meals does not currently document them as cents.
+    They are useful diagnostics but are never compared across units here.
+    """
+
+    expected: str
+    menu_discount_type: str | None
+    quote_discount_type: str | None
+    quote_benefit_type: str | None
+    normalized_menu_discount_type: str
+    normalized_quote_discount_type: str
+    menu_current_price: str | int | float | None
+    menu_original_price: str | int | float | None
+    quote_product_price_cents: int | None
+    quote_original_price_cents: int | None
+    quote_discount_cents: int
+    quote_final_price_cents: int
+    status: str
+    source: str
+
+    def as_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def build_benefit_evidence(
+    *, expected: str, selected_meal: dict[str, Any], quote: NormalizedPriceQuote,
+) -> BenefitEvidence:
+    """Classify only explicit menu/quote evidence; never infer from account state."""
+    expected = expected.strip().upper()
+    menu_discount_type = string_value(selected_meal, "discountType", "discount_type", "benefitType", "benefit_type")
+    quote_discount_type = quote.provider_discount_type
+    quote_benefit_type = quote.provider_benefit_type
+    menu_normalized = normalized_discount_type(menu_discount_type)
+    quote_normalized_candidates = tuple(
+        normalized_discount_type(value)
+        for value in (quote_discount_type, quote_benefit_type)
+        if value
+    )
+    quote_normalized = next((value for value in quote_normalized_candidates if value != "UNKNOWN"), "UNKNOWN")
+
+    menu_matches = menu_normalized == expected
+    quote_matches = expected in quote_normalized_candidates
+    if expected not in {"MCGOLD", "BREAKFAST_CARD"}:
+        status, source = "NOT_REQUIRED", "UNKNOWN"
+    elif menu_matches and quote_matches:
+        status, source = "CONFIRMED", "MENU_AND_QUOTE"
+    elif menu_matches:
+        status, source = "CONFIRMED", "MENU"
+    elif quote_matches:
+        status, source = "CONFIRMED", "QUOTE"
+    elif menu_normalized != "UNKNOWN" and quote_normalized != "UNKNOWN":
+        status, source = "NOT_APPLIED", "MENU_AND_QUOTE"
+    elif menu_normalized != "UNKNOWN":
+        status, source = "NOT_APPLIED", "MENU"
+    elif quote_normalized != "UNKNOWN":
+        status, source = "NOT_APPLIED", "QUOTE"
+    else:
+        status, source = "UNKNOWN", "UNKNOWN"
+
+    return BenefitEvidence(
+        expected=expected,
+        menu_discount_type=menu_discount_type,
+        quote_discount_type=quote_discount_type,
+        quote_benefit_type=quote_benefit_type,
+        normalized_menu_discount_type=menu_normalized,
+        normalized_quote_discount_type=quote_normalized,
+        menu_current_price=_raw_value(selected_meal, "currentPrice", "current_price"),
+        menu_original_price=_raw_value(selected_meal, "originalPrice", "original_price"),
+        quote_product_price_cents=quote.product_price_cents,
+        quote_original_price_cents=quote.original_price_cents,
+        quote_discount_cents=quote.discount_cents,
+        quote_final_price_cents=quote.final_price_cents,
+        status=status,
+        source=source,
+    )
 
 
 def selected_with_order(payload: dict[str, Any]) -> bool:
