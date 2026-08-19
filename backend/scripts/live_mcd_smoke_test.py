@@ -12,18 +12,22 @@ from typing import Any, Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8", errors="backslashreplace")
+
 from app.core.config import settings
 from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.client import McDonaldsMCPClient
 from app.integrations.mcd_mcp.errors import McpError
 from app.integrations.mcd_mcp.normalizers import (
-    CandidateSelectionError, items_snapshot_hash, normalize_price_quote, pickup_take_way_code,
+    CandidateSelectionError, items_snapshot_hash, menu_product_candidates, normalize_price_quote, pickup_take_way_code,
     provider_address, provider_distance, provider_product_code, provider_record_name, provider_store_code,
     resolve_meal, select_provider_candidate, string_value,
 )
 from app.integrations.mcd_mcp.schemas import McdOrderContext
 from app.integrations.mcd_mcp.tools import McpToolAdapter
 from app.services.agent_orders import _records
+from app.services.meal_matcher import MealCandidateMatcher
 
 
 SENSITIVE_SNAPSHOT_KEY_PARTS = ("authorization", "token", "api_key", "apikey", "password", "secret", "payh5url", "pay_h5_url")
@@ -95,6 +99,23 @@ def print_meal_candidates(meals: list[dict[str, Any]]) -> None:
         print(f"DiscountType: {string_value(meal, 'discountType', 'discount_type') or '(unavailable)'}")
 
 
+def print_take_way_options(payload: dict[str, Any]) -> None:
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    options = data.get("takeWayList") if isinstance(data, dict) else None
+    if not isinstance(options, list):
+        return
+    rendered = []
+    for item in options:
+        if not isinstance(item, dict):
+            continue
+        code = string_value(item, "code", "takeWayCode", "take_way_code")
+        label = string_value(item, "name", "title", "subtitle")
+        if code:
+            rendered.append(f"{code}{f' ({label})' if label else ''}")
+    if rendered:
+        print("TAKEWAY OPTIONS FROM MCP: " + ", ".join(rendered))
+
+
 def choose_candidate(
     candidates: list[dict[str, Any]], *, label: str, code_label: str, code_getter: Callable[[dict[str, Any]], str | None],
     specified_code: str | None, input_fn: Callable[[str], str] = input,
@@ -147,6 +168,7 @@ async def main() -> int:
 
     client = McDonaldsMCPClient(settings)
     adapter = McpToolAdapter(client)
+    meal_matcher = MealCandidateMatcher(settings)
     current_capability = "tools/list"
     try:
         tools = await adapter.refresh_tools()
@@ -170,29 +192,54 @@ async def main() -> int:
         store = choose_candidate(stores, label="STORE", code_label="storeCode", code_getter=provider_store_code, specified_code=args.store_code)
         if not store:
             return 2
+        print("SELECTED STORE")
+        print(f"Name: {provider_record_name(store) or '(unavailable)'}")
+        print(f"StoreCode: {provider_store_code(store) or '(unavailable)'}")
 
         context = store_context(args.city, args.store_query, args.meal_query, store)
         current_capability = "get_menu"
         print(f"CALL {adapter.expected_tool_name(current_capability)}")
         menu_result = await adapter.call("get_menu", context)
         save_debug_snapshot("menu", menu_result, args.debug_snapshot)
-        menu = _records(menu_result, ("products", "menu", "items", "data"))
-        query = args.meal_query.replace(" ", "")
-        meals = [item for item in menu if query in (provider_record_name(item) or "").replace(" ", "")]
-        if not meals:
+        menu = menu_product_candidates(menu_result)
+        match = await meal_matcher.match(args.meal_query, menu)
+        meals = match.candidate_records
+        if match.decision == "NONE" or not meals:
             print("MENU FAIL: no matching meals found")
             return 2
-        print("MENU PASS" if len(meals) == 1 else f"MENU PASS: {len(meals)} candidates")
-        if len(meals) > 1:
+        print(f"MENU PASS: {len(menu)} meals")
+        confidence = f"{match.confidence:.0%}"
+        margin = "n/a" if match.margin is None else f"{match.margin:.0%}"
+        top = next((item for item in meals if match.ranked_candidates and provider_product_code(item) == match.ranked_candidates[0].product_code), None)
+        print("MEAL MATCH")
+        print(f"Query: {args.meal_query}")
+        print(f"Method: {match.method}")
+        print(f"Confidence: {confidence}")
+        print(f"Margin: {margin}")
+        if top:
+            print(f"Top1: {provider_record_name(top) or '(unavailable)'} · ProductCode: {provider_product_code(top) or '(unavailable)'}")
+        if match.decision != "AUTO":
+            print("MEAL MATCH REQUIRES CONFIRMATION")
+        if match.decision != "AUTO" or len(meals) > 1:
             print_meal_candidates(meals)
         if stopped_after(args.stop_after, "menu"):
             return 0
-        meal = choose_candidate(meals, label="MENU", code_label="productCode", code_getter=provider_product_code, specified_code=args.product_code)
+        if args.product_code:
+            # A manual override is legal only when it is one of the actual
+            # current query-meals records, not just the short recall list.
+            meal = choose_candidate(menu, label="MENU", code_label="productCode", code_getter=provider_product_code, specified_code=args.product_code)
+        elif match.decision == "AUTO" and match.selected_product_code:
+            meal = next((item for item in meals if provider_product_code(item) == match.selected_product_code), None)
+        else:
+            meal = choose_candidate(meals, label="MENU", code_label="productCode", code_getter=provider_product_code, specified_code=None)
         if not meal:
             return 2
         product_code = provider_product_code(meal)
         if not product_code:
             raise BusinessError("MCP_SCHEMA_CHANGED", "query-meals 候选未返回 productCode。", 502)
+        print("SELECTED MEAL")
+        print(f"Name: {provider_record_name(meal) or '(unavailable)'}")
+        print(f"ProductCode: {product_code}")
 
         detail_context = context.with_updates(product_code=product_code)
         current_capability = "get_meal_detail"
@@ -215,9 +262,9 @@ async def main() -> int:
         if stopped_after(args.stop_after, "price"):
             return 0
         normalized_quote = normalize_price_quote(price_result)
-        price_context = price_context.with_updates(take_way_code=pickup_take_way_code(price_result))
         quote = {**normalized_quote.as_dict(), "items_snapshot_hash": items_snapshot_hash(frozen_items)}
         print(f"Calculated price: ¥{normalized_quote.final_price_cents / 100:.2f}")
+        print_take_way_options(price_result)
     except (McpError, BusinessError) as error:
         detail = getattr(error, "detail", {})
         code = getattr(error, "code", detail.get("code", "MCP_ERROR"))
@@ -236,6 +283,7 @@ async def main() -> int:
         print(f"CREATE ORDER SKIPPED: {reason}")
         print("PAYMENT: NOT ATTEMPTED")
         return 0
+    price_context = price_context.with_updates(take_way_code=pickup_take_way_code(price_result))
     # This path remains opt-in and is intentionally unreachable for the
     # requested read-only workflow. It keeps the existing exact CREATE gate.
     if not sys.stdin.isatty():

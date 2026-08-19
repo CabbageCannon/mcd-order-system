@@ -30,7 +30,7 @@ def run(awaitable):
 
 
 def make_service(db, fake: FakeMcDonaldsMCPClient | None = None, **config_values):
-    config = Settings(min_profit_cents=100, **config_values)
+    config = Settings(min_profit_cents=100, llm_provider="disabled", llm_base_url="", llm_api_key="", llm_model="", **config_values)
     return AgentOrderService(db, fake or FakeMcDonaldsMCPClient(), RuleBasedIntentParser(), config)
 
 
@@ -59,6 +59,8 @@ def test_agent_full_mock_preview_and_profit(db):
     assert order.mcd_calculated_price == 1200
     assert order.expected_profit == 100
     assert order.resolved_items["product_code"] == "COMBO_GOLD_A"
+    assert order.resolved_items["meal_match"]["method"] == "EXACT"
+    assert order.resolved_items["meal_match"]["selected_product_code"] == "COMBO_GOLD_A"
     assert order.resolved_items["customizations"][0]["code"] == "LESS_ICE"
     assert order.resolved_items["customizations"][0]["name"] == "少冰"
 
@@ -70,11 +72,12 @@ def test_multiple_store_and_meal_candidates_require_confirmation(db):
     assert order.agent_status == AgentStatus.NEEDS_STORE_CONFIRMATION
     assert len(order.resolved_store["candidates"]) == 2
 
-    menu = [{"productCode": "A", "name": "麦金卡四件套"}, {"productCode": "B", "name": "麦金卡四件套（其他）"}]
+    menu = [{"productCode": "A", "name": "麦金卡四件套"}, {"productCode": "B", "name": "麦金卡四件套组合"}]
     service = make_service(db, FakeMcDonaldsMCPClient(menu=menu))
     order = run(service.run(agent_order(db, service, "AGENT003").id))
     assert order.agent_status == AgentStatus.NEEDS_MEAL_CONFIRMATION
     assert len(order.resolved_items["meal_candidates"]) == 2
+    assert order.resolved_items["meal_match"]["decision"] == "CONFIRM"
 
 
 def test_llm_fact_injection_and_invalid_customization_are_rejected(db):

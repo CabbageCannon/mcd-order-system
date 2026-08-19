@@ -20,6 +20,14 @@ def _redact(value: str, secret: str) -> str:
     return value.replace(secret, "[REDACTED]") if secret else value
 
 
+def _connection_error_message(error: Exception | None, secret: str) -> str:
+    """Keep transport errors useful when ``str(httpx_error)`` is blank."""
+    if error is None:
+        return "MCP request failed."
+    detail = str(error).strip() or f"{type(error).__name__} while contacting the MCP server."
+    return _redact(detail, secret)
+
+
 def _json_from_sse(payload: str) -> dict[str, Any]:
     for line in payload.splitlines():
         if line.startswith("data:"):
@@ -49,6 +57,7 @@ class McDonaldsMCPClient(McpClientProtocol):
         self._url = config.mcd_mcp_url.rstrip("/")
         self._token = config.mcd_mcp_token
         self._timeout = config.mcd_tool_timeout_seconds
+        self._read_retry_attempts = max(1, config.mcd_read_retry_attempts)
         self._session_id: str | None = None
         self._initialized = False
         self._request_id = 0
@@ -66,7 +75,10 @@ class McDonaldsMCPClient(McpClientProtocol):
         return headers
 
     async def _request(self, method: str, params: dict[str, Any], *, retry: bool) -> dict[str, Any]:
-        attempts = 2 if retry else 1
+        # Reads may be retried for transient network failures.  The caller
+        # always sets retry=False for create-order, so a possible creation is
+        # never replayed.
+        attempts = self._read_retry_attempts if retry else 1
         last_error: Exception | None = None
         for attempt in range(attempts):
             self._request_id += 1
@@ -89,20 +101,20 @@ class McDonaldsMCPClient(McpClientProtocol):
                 if not isinstance(result, dict):
                     raise McpProtocolError("MCP response did not include a result object.")
                 return result
-            except (httpx.TimeoutException, httpx.NetworkError) as error:
+            except httpx.TransportError as error:
                 last_error = error
                 if attempt + 1 < attempts:
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.2 * (attempt + 1))
                     continue
             except httpx.HTTPStatusError as error:
                 last_error = error
                 if retry and response.status_code >= 500 and attempt + 1 < attempts:
-                    await asyncio.sleep(0.2)
+                    await asyncio.sleep(0.2 * (attempt + 1))
                     continue
                 break
             except McpProtocolError:
                 raise
-        message = _redact(str(last_error or "MCP request failed."), self._token)
+        message = _connection_error_message(last_error, self._token)
         raise McpConnectionError(message)
 
     async def _notify(self, method: str, params: dict[str, Any]) -> None:
@@ -115,8 +127,8 @@ class McDonaldsMCPClient(McpClientProtocol):
             if session_id:
                 self._session_id = session_id
             response.raise_for_status()
-        except (httpx.TimeoutException, httpx.NetworkError, httpx.HTTPStatusError) as error:
-            raise McpConnectionError(_redact(str(error), self._token)) from error
+        except (httpx.TransportError, httpx.HTTPStatusError) as error:
+            raise McpConnectionError(_connection_error_message(error, self._token)) from error
 
     async def _ensure_initialized(self) -> None:
         if self._initialized:

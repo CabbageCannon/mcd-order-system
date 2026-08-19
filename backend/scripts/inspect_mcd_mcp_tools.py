@@ -72,7 +72,7 @@ async def main() -> int:
     try:
         tools = await McDonaldsMCPClient(settings).list_tools()
     except McpError as error:
-        print(f"INSPECTOR FAILED: {error.code}")
+        print(f"INSPECTOR FAILED: {error.code}: {error.message}")
         return 1
     snapshot = {"tools": [
         {"name": tool.name, "description": tool.description, "inputSchema": tool.input_schema}

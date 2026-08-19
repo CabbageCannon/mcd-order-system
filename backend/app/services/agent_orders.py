@@ -14,12 +14,13 @@ from app.core.errors import BusinessError
 from app.integrations.llm import FACT_KEYS, IntentParserProtocol, build_intent_parser
 from app.integrations.mcd_mcp.errors import McpCreateUnknownResultError, McpError
 from app.integrations.mcd_mcp.normalizers import (
-    items_snapshot_hash, normalize_price_quote, normalized_discount_type, pickup_take_way_code,
+    items_snapshot_hash, menu_product_candidates, normalize_price_quote, normalized_discount_type, pickup_take_way_code,
     provider_product_code, provider_record_code, provider_record_name, provider_store_code, resolve_meal, selected_with_order,
 )
 from app.integrations.mcd_mcp.schemas import McdOrderContext, McpClientProtocol
 from app.integrations.mcd_mcp.tools import McpToolAdapter
 from app.models import AgentStatus, BusinessOrder, OrderEvent, ProductVariant, SaleProduct
+from app.services.meal_matcher import MealCandidateMatcher, MealMatchResult
 from app.services.orders import product_snapshot
 
 
@@ -66,12 +67,13 @@ def _value(payload: dict[str, Any], *keys: str) -> str | None:
 
 
 class AgentOrderService:
-    def __init__(self, db: Session, client: McpClientProtocol, parser: IntentParserProtocol | None = None, config: Settings = settings) -> None:
+    def __init__(self, db: Session, client: McpClientProtocol, parser: IntentParserProtocol | None = None, config: Settings = settings, meal_matcher: MealCandidateMatcher | None = None) -> None:
         self.db = db
         self.client = client
         self.tools = McpToolAdapter(client)
         self.parser = parser or build_intent_parser(config)
         self.config = config
+        self.meal_matcher = meal_matcher or MealCandidateMatcher(config)
 
     def _order(self, order_id: int) -> BusinessOrder:
         order = self.db.get(BusinessOrder, order_id)
@@ -202,11 +204,18 @@ class AgentOrderService:
             store_context = self._store_context(intent, store)
             if not order.resolved_items or not isinstance(order.resolved_items.get("selected_meal"), dict):
                 menu_result = await self._call_tool(order, "get_menu", store_context)
-                menu = _records(menu_result, ("products", "menu", "items", "data"))
-                candidates = self._meal_candidates(menu, intent)
-                if len(candidates) != 1:
-                    return self._set(order, AgentStatus.NEEDS_MEAL_CONFIRMATION, "MEAL_NEEDS_CONFIRMATION", "套餐候选不唯一，请管理员选择。", fields={"resolved_items": {"meal_candidates": candidates}})
-                order = self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"已从当前门店菜单确认套餐：{_candidate_name(candidates[0])}。", fields={"resolved_items": {"selected_meal": candidates[0], "meal_candidates": candidates}})
+                menu = menu_product_candidates(menu_result)
+                match = await self._match_meal_candidates(menu, intent)
+                if match.decision == "NONE":
+                    raise BusinessError("MEAL_NOT_FOUND", "当前门店菜单没有可确认的套餐候选。", 409)
+                fields = {"meal_candidates": match.candidate_records, "meal_match": match.as_dict()}
+                if match.decision != "AUTO" or not match.selected_product_code:
+                    return self._set(order, AgentStatus.NEEDS_MEAL_CONFIRMATION, "MEAL_NEEDS_CONFIRMATION", "套餐匹配置信度不足，请管理员确认。", fields={"resolved_items": fields})
+                selected = next((item for item in match.candidate_records if provider_product_code(item) == match.selected_product_code), None)
+                if not selected:
+                    raise BusinessError("MCP_SCHEMA_CHANGED", "套餐匹配结果不属于当前 MCP 菜单候选。", 502)
+                fields["selected_meal"] = selected
+                order = self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"已自动确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": fields}, metadata={"method": match.method, "confidence": match.confidence, "margin": match.margin})
             meal = order.resolved_items["selected_meal"]
             product_code = provider_product_code(meal)
             if not product_code:
@@ -232,7 +241,7 @@ class AgentOrderService:
             price_context = detail_context.with_updates(resolved_mcd_items=mcp_ready_items, customizations=customizations)
             quote = await self._call_tool(order, "calculate_price", price_context)
             normalized_quote = normalize_price_quote(quote)
-            take_way_code = pickup_take_way_code(quote)
+            take_way_code = pickup_take_way_code(quote, str(intent.get("takeaway_type", "")))
             self._benefit_guard(order, normalized_quote.provider_discount_type)
             price = normalized_quote.final_price_cents
             profit = (order.xianyu_sale_price or 0) - price
@@ -253,11 +262,8 @@ class AgentOrderService:
             self._error(order, error.code, error.message)
             raise BusinessError(error.code, error.message, 502) from error
 
-    @staticmethod
-    def _meal_candidates(menu: list[dict[str, Any]], intent: dict[str, Any]) -> list[dict[str, Any]]:
-        query = _normalized(str(intent.get("meal_query", "")))
-        matched = [item for item in menu if query and query in _normalized(_candidate_name(item))]
-        return matched
+    async def _match_meal_candidates(self, menu: list[dict[str, Any]], intent: dict[str, Any]) -> MealMatchResult:
+        return await self.meal_matcher.match(str(intent.get("meal_query", "")), menu)
 
     async def select_store(self, order_id: int, candidate_id: str) -> BusinessOrder:
         order = self._order(order_id)
@@ -278,7 +284,7 @@ class AgentOrderService:
         selected = next((item for item in candidates if isinstance(item, dict) and provider_product_code(item) == candidate_id), None)
         if not selected:
             raise BusinessError("INVALID_MEAL_SELECTION", "所选套餐不在 MCP 返回的候选范围内。", 400)
-        self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"管理员确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": {"selected_meal": selected, "meal_candidates": candidates}})
+        self._set(order, AgentStatus.RESOLVING_CONFIGURATION, "MEAL_RESOLVED", f"管理员确认套餐：{_candidate_name(selected)}。", fields={"resolved_items": {**(order.resolved_items or {}), "selected_meal": selected, "meal_candidates": candidates}})
         return await self.run(order_id)
 
     def override_profit_guard(self, order_id: int, confirmed: bool) -> BusinessOrder:

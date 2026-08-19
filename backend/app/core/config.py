@@ -64,7 +64,11 @@ class Settings(BaseSettings):
     min_profit_cents: int = 100
     max_agent_steps: int = 20
     mcd_tool_timeout_seconds: float = 15.0
+    mcd_read_retry_attempts: int = 3
     allow_with_order_card_purchase: bool = False
+    meal_auto_match_min_confidence: float = 0.92
+    meal_auto_match_min_margin: float = 0.15
+    meal_match_recall_limit: int = 10
 
     @field_validator("admin_password_hash", mode="before")
     @classmethod

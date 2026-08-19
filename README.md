@@ -90,6 +90,7 @@ LIVE_TEST_MAX_ORDERS=2
 MIN_PROFIT_CENTS=100
 MAX_AGENT_STEPS=20
 MCD_TOOL_TIMEOUT_SECONDS=15
+MCD_READ_RETRY_ATTEMPTS=3
 ALLOW_WITH_ORDER_CARD_PURCHASE=false
 ```
 
@@ -150,9 +151,11 @@ npm run dev
 - `query-order`
 - `order-list`（仅用于 `UNKNOWN_CREATE_RESULT` 后的人工核对）
 
-普通到店自取固定为 `beType=1`、`orderType=1`；门店查询使用 `searchType=2`，下游不传 `beCode`。每种能力都使用 `McdOrderContext` 和专属 Builder：详情的 `productCode` 只能来自菜单，报价与创建复用同一份冻结 `resolved_mcd_items`。找不到精确 Tool 时返回 `EXPECTED_MCP_TOOL_MISSING`，required/conditional 参数或嵌套 DTO 不兼容时返回 `MCP_TOOL_SCHEMA_CHANGED`，不会猜测其他 Tool 或伪造请求参数。
+普通到店自取固定为 `beType=1`、`orderType=1`；门店查询使用 `searchType=2`，下游不传 `beCode`。每种能力都使用 `McdOrderContext` 和专属 Builder：详情的 `productCode` 只能来自菜单，报价与创建复用同一份冻结 `resolved_mcd_items`。找不到精确 Tool 时返回 `EXPECTED_MCP_TOOL_MISSING`，required/conditional 参数或嵌套 DTO 不兼容时返回 `MCP_TOOL_SCHEMA_CHANGED`，不会猜测其他 Tool 或伪造请求参数。只读 MCP 调用在出现瞬时网络错误时最多按 `MCD_READ_RETRY_ATTEMPTS` 重试；`create-order` 永不重试。
 
 如果配置 `LLM_API_KEY`、`LLM_BASE_URL` 和 `LLM_MODEL`，会使用 OpenAI-compatible LLM 仅解析 `store_query`、`meal_query`、主食/小食/饮料、定制意图和取餐方式。没有 LLM 配置时使用受限的规则解析器。无论哪种解析器，含有 ProductCode、门店 ID 或价格字段的 LLM 输出都会被拒绝。
+
+套餐匹配先对当前 `query-meals` 返回的真实商品名做标准化精确匹配；唯一精确匹配直接选中。其他情况最多召回 `MEAL_MATCH_RECALL_LIMIT`（默认 10）个 MCP 候选给受限 LLM 排序，LLM 只能返回这些候选已有的 `productCode`。仅当置信度达到 `MEAL_AUTO_MATCH_MIN_CONFIDENCE`（默认 0.92）且第一、二名差值达到 `MEAL_AUTO_MATCH_MIN_MARGIN`（默认 0.15）才会自动选择；LLM 不可用、候选不唯一或分数不足时必须由管理员确认。后台会保留并展示 `meal_match` 的方法、置信度和候选来源。
 
 ## Agent 状态与后台使用
 

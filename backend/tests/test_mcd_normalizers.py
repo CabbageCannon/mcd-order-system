@@ -4,7 +4,7 @@ import pytest
 
 from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.normalizers import (
-    ResolvedMeal, items_snapshot_hash, normalize_price_quote, pickup_take_way_code, provider_product_code,
+    ResolvedMeal, items_snapshot_hash, menu_product_candidates, normalize_price_quote, pickup_take_way_code, provider_product_code,
     provider_record_name, provider_store_code, resolve_meal, validate_mcp_ready_items,
 )
 
@@ -18,6 +18,16 @@ def test_provider_candidate_normalizers_keep_names_separate_from_codes():
     assert provider_product_code(meal) == "P1"
 
 
+def test_menu_candidates_support_live_code_keyed_meals_map_without_inventing_codes():
+    payload = {
+        "data": {
+            "categories": [{"name": "精选", "meals": [{"code": "9900", "tags": ["麦金卡"]}]}],
+            "meals": {"9900": {"name": "麦辣鸡腿堡四件套", "currentPrice": "28"}},
+        }
+    }
+    assert menu_product_candidates(payload) == [{"name": "麦辣鸡腿堡四件套", "currentPrice": "28", "productCode": "9900"}]
+
+
 def test_price_normalizer_uses_only_explicit_cent_fields():
     quote = normalize_price_quote({"totalCents": 1600, "itemCents": 1700, "discountCents": 100, "discountType": "MCGOLD"})
     assert quote.final_price_cents == 1600
@@ -27,9 +37,22 @@ def test_price_normalizer_uses_only_explicit_cent_fields():
     assert unit_unknown.value.detail["code"] == "MCP_PRICE_SCHEMA_CHANGED"
 
 
+def test_price_normalizer_supports_live_documented_cent_field_names():
+    quote = normalize_price_quote({"data": {"price": 5200, "originalPrice": 5200, "productPrice": 5200, "discount": 0}})
+    assert quote.final_price_cents == 5200
+    assert quote.original_price_cents == 5200
+    assert quote.product_price_cents == 5200
+    assert quote.discount_cents == 0
+
+
 def test_pickup_take_way_code_is_taken_from_calculate_price_response():
     quote = {"data": {"takeWayList": [{"code": "PROVIDER_DINE_IN", "name": "店内取餐"}]}}
     assert pickup_take_way_code(quote) == "PROVIDER_DINE_IN"
+
+
+def test_pickup_take_way_code_supports_live_title_and_subtitle_labels():
+    quote = {"data": {"takeWayList": [{"code": "eat-in", "title": "堂食", "subtitle": "店内用餐"}, {"code": "take-in-store", "title": "外带", "subtitle": "店内自提"}]}}
+    assert pickup_take_way_code(quote, "店内取餐") == "eat-in"
 
 
 def test_default_meal_generates_the_confirmed_mcp_request_shape():
@@ -71,6 +94,28 @@ def test_default_single_product_uses_product_code_and_quantity_only():
     items = ResolvedMeal("ABC", [], []).mcp_ready_items()
     assert items == [{"productCode": "ABC", "quantity": 1}]
     validate_mcp_ready_items(items)
+
+
+def test_live_rounds_choices_and_nested_modification_are_converted_to_confirmed_request_fields():
+    detail = {"data": {"rounds": [
+        {"id": 1, "minQuantity": 1, "choices": [{"code": "BURGER", "name": "麦辣鸡腿汉堡", "quantity": 1, "isDefault": 1}]},
+        {"id": 2, "minQuantity": 1, "choices": [{
+            "code": "COKE", "name": "可乐中杯", "quantity": 1, "isDefault": 1, "supportModify": True,
+            "modification": {"items": [{"minValues": 1, "maxValues": 1, "values": [
+                {"code": "ICE", "name": "标准", "selectedQuantity": 1, "selectedKey": "0-1"},
+                {"code": "ICE", "name": "少冰", "selectedQuantity": 0, "selectedKey": "1-1"},
+            ]}]},
+        }]},
+    ]}}
+    meal = resolve_meal(detail, product_code="COMBO", intent={"main": "", "side": "", "drink": "", "customizations": ["可乐少冰"]})
+    assert meal.mcp_ready_items() == [{
+        "productCode": "COMBO", "quantity": 1,
+        "modification": {"values": [{"code": "ICE", "key": "1-1", "quantity": 1}]},
+        "roundList": [
+            {"round": "1", "comboItemList": [{"code": "BURGER", "quantity": 1}]},
+            {"round": "2", "comboItemList": [{"code": "COKE", "quantity": 1}]},
+        ],
+    }]
 
 
 def test_default_options_without_is_default_are_rejected_instead_of_guessing():
