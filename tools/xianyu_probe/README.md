@@ -133,6 +133,44 @@ interesting fields:
 
 分析会按 marker 前后默认 10 秒分组，比较每一步附近出现了哪些事件、哪些字段新出现，重点保留真实存在的 `itemId`、`orderNo`、`tradeId`、`sku`、`amount`、`status`、`cid` 等字段。
 
+## 只读历史排查
+
+如果卖家端能看到消息，但 WebSocket probe 没有收到 `reminderContent` / `senderUserId` / `cid`，先不要接入正式业务。可以用下面两个只读脚本拆分问题。
+
+### 1. 从 WebSocket 启动摘要中的 sessionId 拉历史
+
+这个脚本读取本机 `.runtime/.../raw-local.jsonl` 中已经捕获到的 `/s/vulcan` 会话摘要，然后调用只读 `listUserMessages`：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\history_probe.py `
+  --source-raw .runtime\xianyu-probe\raw-local.jsonl `
+  --output-dir .runtime\xianyu-probe-history `
+  --needle XIANYU_TEST_004
+```
+
+它不会回复、不会改商品、不会改订单。命中时只打印 session hash，不打印完整消息或 Cookie。
+
+### 2. MTOP 最近会话 / 消息同步探针
+
+如果启动摘要里没有目标会话，可以拉最近普通买家会话：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\mtop_sync_probe.py `
+  --output-dir .runtime\xianyu-probe-mtop `
+  --session-types 1 `
+  --fetch-sessions 50 `
+  --message-sessions 30 `
+  --needle XIANYU_TEST_004
+```
+
+常见 `sessionTypes`：
+
+- `1`：普通单聊 / 买家会话
+- `3`：系统消息
+- `1,28,19,13,15,32,3`：前端源码中出现的全量列表
+
+如果 Cookie 对应的账号不是卖家账号，probe 可能只能看到该账号自己的买家侧历史。一个很实用的判断方式是：在 `/s/vulcan` 会话摘要中，当前登录用户如果总是出现在 `extUserId`，而从不出现在 `ownerUserId` / `itemSellerId`，通常说明当前 Cookie 不是商品 owner / 卖家账号 Cookie。
+
 ## 重新分析旧 raw-local
 
 如果修复了解密或解析逻辑，不需要重新跑真实订单，可以先重放旧日志：
