@@ -100,6 +100,25 @@ class AgentCreateConfirmation(StrictModel):
     confirm_create_order: bool = False
 
 
+class ConversationCreate(StrictModel):
+    title: str | None = Field(default=None, max_length=256)
+
+
+class ConversationMessageCreate(StrictModel):
+    content: str = Field(min_length=1, max_length=5000)
+    xianyu_order_no: str | None = Field(default=None, max_length=128)
+    xianyu_sale_price: int | None = Field(default=None, ge=0)
+    product_variant_id: int | None = Field(default=None, gt=0)
+
+
+class ConversationAction(StrictModel):
+    action: str = Field(min_length=1, max_length=64)
+    candidate_id: str | None = Field(default=None, max_length=256)
+    selections: list[AgentConfigurationSelectionItem] | None = Field(default=None, max_length=20)
+    confirm_create_order: bool = False
+    confirm_profit_guard_override: bool = False
+
+
 class AdminOrderCreate(StrictModel):
     xianyu_order_no: str = Field(min_length=1, max_length=128)
     product_variant_id: int = Field(gt=0)

@@ -123,6 +123,23 @@ def dashboard(db: Session = Depends(get_db), _: str = Depends(require_admin)):
     return service(db).dashboard()
 
 
+@router.get("/settings/summary")
+def settings_summary(_: str = Depends(require_admin)):
+    summary = settings.safe_summary()
+    return {
+        "mcd_mcp_token_configured": summary["mcd_mcp_token_configured"],
+        "llm_provider": settings.llm_provider,
+        "llm_model": settings.llm_model if settings.llm_api_key else "",
+        "llm_api_key_configured": bool(settings.llm_api_key),
+        "jwt_secret_configured": not summary["jwt_secret_using_default"],
+        "min_profit_cents": settings.min_profit_cents,
+        "allow_live_order_creation": settings.allow_live_order_creation,
+        "allow_with_order_card_purchase": settings.allow_with_order_card_purchase,
+        "max_agent_steps": settings.max_agent_steps,
+        "max_order_status_query_attempts": settings.max_order_status_query_attempts,
+    }
+
+
 @router.get("/orders")
 def list_orders(status: str | None = None, db: Session = Depends(get_db), _: str = Depends(require_admin)):
     statement = select(BusinessOrder).order_by(BusinessOrder.created_at.desc())

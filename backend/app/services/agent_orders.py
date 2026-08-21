@@ -69,7 +69,16 @@ def _value(payload: dict[str, Any], *keys: str) -> str | None:
 
 
 class AgentOrderService:
-    def __init__(self, db: Session, client: McpClientProtocol, parser: IntentParserProtocol | None = None, config: Settings = settings, meal_matcher: MealCandidateMatcher | None = None, configuration_matcher: RoundChoiceMatcher | None = None) -> None:
+    def __init__(
+        self,
+        db: Session,
+        client: McpClientProtocol,
+        parser: IntentParserProtocol | None = None,
+        config: Settings = settings,
+        meal_matcher: MealCandidateMatcher | None = None,
+        configuration_matcher: RoundChoiceMatcher | None = None,
+        event_sink: Any | None = None,
+    ) -> None:
         self.db = db
         self.client = client
         self.tools = McpToolAdapter(client)
@@ -77,6 +86,7 @@ class AgentOrderService:
         self.config = config
         self.meal_matcher = meal_matcher or MealCandidateMatcher(config)
         self.configuration_matcher = configuration_matcher or RoundChoiceMatcher(config)
+        self.event_sink = event_sink
 
     def _order(self, order_id: int) -> BusinessOrder:
         order = self.db.get(BusinessOrder, order_id)
@@ -99,6 +109,8 @@ class AgentOrderService:
         trace.append(trace_item)
         order.agent_trace = trace
         self._event(order, event_type, old, status.value, message, metadata)
+        if self.event_sink:
+            self.event_sink.emit_state_change(order, event_type, message, metadata)
         self.db.commit()
         self.db.refresh(order)
         return order
@@ -127,7 +139,17 @@ class AgentOrderService:
         current_status = AgentStatus(order.agent_status)
         step = sum(1 for item in (order.agent_trace or []) if item.get("event") == "MCP_TOOL_CALLED") + 1
         self._set(order, current_status, "MCP_TOOL_CALLED", f"调用 MCP 能力：{capability}。", metadata={"capability": capability, "step": step})
-        return await self.tools.call(capability, context)
+        provider_tool = self.tools.expected_tool_name(capability)
+        event = self.event_sink.emit_tool_started(order.id, capability, provider_tool) if self.event_sink else None
+        try:
+            result = await self.tools.call(capability, context)
+        except Exception as error:
+            if self.event_sink and event is not None:
+                self.event_sink.complete_tool(event, success=False, message=f"{provider_tool} 调用失败。", metadata={"error": type(error).__name__})
+            raise
+        if self.event_sink and event is not None:
+            self.event_sink.complete_tool(event, success=True, message=f"{provider_tool} 调用完成。", metadata={"capability": capability})
+        return result
 
     @staticmethod
     def _store_context(intent: dict[str, Any], store: dict[str, Any]) -> McdOrderContext:
@@ -195,9 +217,9 @@ class AgentOrderService:
             agent_status=AgentStatus.RECEIVED.value, agent_trace=[],
         )
         self.db.add(order)
-        self.db.flush()
-        self._event(order, "ORDER_CREATED", None, AgentStatus.RECEIVED.value, "创建卖家侧 Agent 订单。")
         try:
+            self.db.flush()
+            self._event(order, "ORDER_CREATED", None, AgentStatus.RECEIVED.value, "创建卖家侧 Agent 订单。")
             self.db.commit()
         except IntegrityError as error:
             self.db.rollback()
@@ -210,7 +232,18 @@ class AgentOrderService:
         if order.agent_status not in {AgentStatus.RECEIVED.value, AgentStatus.RESOLVING_STORE.value, AgentStatus.RESOLVING_MEAL.value, AgentStatus.RESOLVING_CONFIGURATION.value, AgentStatus.CALCULATING_PRICE.value}:
             raise BusinessError("INVALID_AGENT_STATE", f"订单当前为 {order.agent_status}，不能继续处理。", 409)
         try:
+            parse_event = None
+            if self.event_sink and not order.parsed_customer_request:
+                parse_event = self.event_sink.emit(
+                    "INTENT_PARSE_STARTED",
+                    "正在理解订单需求。",
+                    order_id=order.id,
+                    started_at=utcnow(),
+                    commit=True,
+                )
             intent = order.parsed_customer_request or await self.parser.parse(order.raw_customer_request)
+            if self.event_sink and parse_event is not None:
+                self.event_sink.complete_event(parse_event, "INTENT_PARSED", "已解析订单需求。")
             if FACT_KEYS.intersection(intent):
                 raise BusinessError("LLM_FACT_INJECTION", "意图解析包含 ProductCode、价格或门店 ID 等 MCP 事实字段。", 400)
             if not intent.get("store_query"):

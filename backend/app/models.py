@@ -46,6 +46,30 @@ class AgentStatus(StrEnum):
     ERROR = "ERROR"
 
 
+class ConversationRole(StrEnum):
+    USER = "USER"
+    ASSISTANT = "ASSISTANT"
+    SYSTEM = "SYSTEM"
+
+
+class ConversationMessageType(StrEnum):
+    TEXT = "TEXT"
+    STATUS = "STATUS"
+    TOOL = "TOOL"
+    CONFIRMATION = "CONFIRMATION"
+    ORDER_PREVIEW = "ORDER_PREVIEW"
+    PAYMENT = "PAYMENT"
+    ERROR = "ERROR"
+
+
+class AgentRunStatus(StrEnum):
+    QUEUED = "QUEUED"
+    RUNNING = "RUNNING"
+    WAITING_USER = "WAITING_USER"
+    COMPLETED = "COMPLETED"
+    FAILED = "FAILED"
+
+
 class SaleProduct(Base):
     __tablename__ = "sale_products"
 
@@ -193,6 +217,8 @@ class BusinessOrder(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
     events: Mapped[list[OrderEvent]] = relationship(back_populates="order", cascade="all, delete-orphan")
+    conversations: Mapped[list[ConversationSession]] = relationship(back_populates="active_order")
+    agent_runs: Mapped[list[AgentRun]] = relationship(back_populates="business_order")
 
 
 class OrderEvent(Base):
@@ -209,3 +235,75 @@ class OrderEvent(Base):
     metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     order: Mapped[BusinessOrder] = relationship(back_populates="events")
+
+
+class ConversationSession(Base):
+    __tablename__ = "conversation_sessions"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    title: Mapped[str] = mapped_column(String(256), default="新对话")
+    active_order_id: Mapped[int | None] = mapped_column(ForeignKey("business_orders.id"), nullable=True, index=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    active_order: Mapped[BusinessOrder | None] = relationship(back_populates="conversations")
+    messages: Mapped[list[ConversationMessage]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="ConversationMessage.id"
+    )
+    runs: Mapped[list[AgentRun]] = relationship(
+        back_populates="conversation", cascade="all, delete-orphan", order_by="AgentRun.id"
+    )
+
+
+class ConversationMessage(Base):
+    __tablename__ = "conversation_messages"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversation_sessions.id"), index=True)
+    role: Mapped[str] = mapped_column(String(32))
+    type: Mapped[str] = mapped_column(String(32), default=ConversationMessageType.TEXT.value)
+    content: Mapped[str] = mapped_column(Text, default="")
+    metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    conversation: Mapped[ConversationSession] = relationship(back_populates="messages")
+
+
+class AgentRun(Base):
+    __tablename__ = "agent_runs"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    conversation_id: Mapped[int] = mapped_column(ForeignKey("conversation_sessions.id"), index=True)
+    business_order_id: Mapped[int | None] = mapped_column(ForeignKey("business_orders.id"), nullable=True, index=True)
+    status: Mapped[str] = mapped_column(String(32), default=AgentRunStatus.QUEUED.value, index=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    current_step: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
+
+    conversation: Mapped[ConversationSession] = relationship(back_populates="runs")
+    business_order: Mapped[BusinessOrder | None] = relationship(back_populates="agent_runs")
+    events: Mapped[list[AgentEvent]] = relationship(
+        back_populates="run", cascade="all, delete-orphan", order_by="AgentEvent.id"
+    )
+
+
+class AgentEvent(Base):
+    __tablename__ = "agent_events"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    run_id: Mapped[int] = mapped_column(ForeignKey("agent_runs.id"), index=True)
+    order_id: Mapped[int | None] = mapped_column(ForeignKey("business_orders.id"), nullable=True, index=True)
+    event_type: Mapped[str] = mapped_column(String(64), index=True)
+    message: Mapped[str] = mapped_column(Text, default="")
+    capability: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    provider_tool: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    metadata_json: Mapped[dict[str, Any]] = mapped_column("metadata", JSON, default=dict)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+    run: Mapped[AgentRun] = relationship(back_populates="events")

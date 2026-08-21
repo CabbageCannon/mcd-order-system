@@ -87,3 +87,34 @@ export interface AgentOrder {
   provider_raw_status: Record<string, unknown> | null; pickup_code: string | null; agent_trace: { at: string; event: string; message: string }[]
   creation_attempt_id: string | null; create_order_requested_at: string | null; created_at: string
 }
+
+export type ConversationRole = 'USER' | 'ASSISTANT' | 'SYSTEM'
+export type ConversationMessageType = 'TEXT' | 'STATUS' | 'TOOL' | 'CONFIRMATION' | 'ORDER_PREVIEW' | 'PAYMENT' | 'ERROR'
+export type AgentRunStatus = 'QUEUED' | 'RUNNING' | 'WAITING_USER' | 'COMPLETED' | 'FAILED'
+
+export interface AgentEvent {
+  id: number; run_id: number; order_id: number | null; event_type: string; message: string
+  capability: string | null; provider_tool: string | null; started_at: string | null; finished_at: string | null
+  duration_ms: number | null; metadata: Record<string, unknown>; created_at: string
+}
+
+export interface AgentRun {
+  id: number; conversation_id: number; business_order_id: number | null; status: AgentRunStatus
+  started_at: string | null; finished_at: string | null; duration_ms: number | null; current_step: string | null
+  created_at: string; events?: AgentEvent[]
+}
+
+export interface ConversationMessage {
+  id: number; conversation_id: number; role: ConversationRole; type: ConversationMessageType
+  content: string; metadata: Record<string, unknown>; created_at: string
+}
+
+export interface Conversation {
+  id: number; title: string; active_order_id: number | null; created_at: string; updated_at: string
+  active_order: AgentOrder | null; messages: ConversationMessage[]; runs: AgentRun[]
+}
+
+export interface ConversationSummary {
+  id: number; title: string; active_order_id: number | null; agent_status: AgentStatus | null
+  created_at: string; updated_at: string
+}

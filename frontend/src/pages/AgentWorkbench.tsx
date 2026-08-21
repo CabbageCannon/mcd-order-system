@@ -44,7 +44,7 @@ function candidates(source: Record<string, unknown> | null, key: string): Record
   return Array.isArray(value) ? value.filter((item): item is Record<string, unknown> => typeof item === 'object' && item !== null) : []
 }
 
-export function AgentWorkbench() {
+export function LegacyAgentWorkbench() {
   const [form] = Form.useForm<AgentInputValues>()
   const [mcp, setMcp] = useState<McpStatus | null>(null)
   const [variants, setVariants] = useState<ProductVariant[]>([])
@@ -208,3 +208,5 @@ export function AgentWorkbench() {
     </Row>
   </Space>
 }
+
+export const AgentWorkbench = LegacyAgentWorkbench

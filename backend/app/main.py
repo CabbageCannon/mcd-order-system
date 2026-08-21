@@ -7,10 +7,11 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from app.api import admin, agent, customer
+from app.api import admin, agent, conversations, customer
 from app.core.config import admin_password_hash_issue, settings
 from app.core.errors import BusinessError
 from app.integrations.mcd_mcp.client import build_mcp_registry
+from app.services.agent_runtime import AgentRunManager
 
 logger = logging.getLogger("mcd_order_agent.config")
 
@@ -28,7 +29,9 @@ async def lifespan(app: FastAPI):
         logger.error("ADMIN_PASSWORD_HASH_FORMAT_INVALID: %s", issue)
     app.state.mcd_mcp_registry = build_mcp_registry()
     await app.state.mcd_mcp_registry.refresh_health()
+    app.state.agent_run_manager = AgentRunManager(app.state.mcd_mcp_registry)
     yield
+    await app.state.agent_run_manager.shutdown()
 
 
 app = FastAPI(title="McDonald's Order Agent", version="0.2.0", lifespan=lifespan)
@@ -52,3 +55,4 @@ def health():
 app.include_router(customer.router)
 app.include_router(admin.router)
 app.include_router(agent.router)
+app.include_router(conversations.router)

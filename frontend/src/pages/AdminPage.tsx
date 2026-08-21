@@ -1,16 +1,17 @@
-import { AppstoreOutlined, DatabaseOutlined, DashboardOutlined, LogoutOutlined, PlusOutlined, RobotOutlined, ShoppingOutlined, UnorderedListOutlined } from '@ant-design/icons'
+import { AppstoreOutlined, DatabaseOutlined, DashboardOutlined, LogoutOutlined, PlusOutlined, RobotOutlined, SettingOutlined, ShoppingOutlined, UnorderedListOutlined } from '@ant-design/icons'
 import {
   Alert, Button, Card, Col, Drawer, Form, Input, InputNumber, Layout, Menu, Modal, Popconfirm,
   Row, Select, Space, Statistic, Switch, Table, Tag, Typography, message,
 } from 'antd'
 import { useCallback, useEffect, useState } from 'react'
 import { api, errorCode, errorMessage } from '../api/client'
-import { AgentWorkbench } from './AgentWorkbench'
+import { LegacyAgentWorkbench } from './AgentWorkbench'
+import { ChatWorkbench } from './ChatWorkbench'
 import type { AdminCustomizationGroup, AdminOrder, Dashboard, ProductVariant, SaleProduct, Store } from '../types'
 import { money } from '../utils/money'
 import { statusColors, statusLabels } from '../utils/status'
 
-type Section = 'agent' | 'dashboard' | 'orders' | 'products' | 'variants' | 'catalog'
+type Section = 'chat' | 'history' | 'settings' | 'legacy' | 'dashboard' | 'orders' | 'products' | 'variants' | 'catalog'
 interface LoginValues { username: string; password: string }
 interface CreateOrderValues { xianyu_order_no: string; product_variant_id: number; customer_note?: string }
 interface FulfillValues { mcd_order_no: string; pickup_code: string; actual_cost: number; admin_note?: string }
@@ -185,11 +186,16 @@ function CatalogView() {
 
 export function AdminPage() {
   const [authenticated, setAuthenticated] = useState(Boolean(localStorage.getItem('admin_access_token')))
-  const [section, setSection] = useState<Section>('agent')
+  const [section, setSection] = useState<Section>('chat')
   const logout = () => { localStorage.removeItem('admin_access_token'); setAuthenticated(false) }
   if (!authenticated) return <LoginPanel onLogin={() => setAuthenticated(true)} />
-  const content = { agent: <AgentWorkbench />, dashboard: <DashboardView />, orders: <OrdersView />, products: <ProductsView />, variants: <VariantsView />, catalog: <CatalogView /> }[section]
+  const content = {
+    chat: <ChatWorkbench initialSection="chat" />, history: <ChatWorkbench initialSection="history" />, settings: <ChatWorkbench initialSection="settings" />, legacy: <LegacyAgentWorkbench />,
+    dashboard: <DashboardView />, orders: <OrdersView />, products: <ProductsView />, variants: <VariantsView />, catalog: <CatalogView />,
+  }[section]
   return <Layout className="admin-layout"><Sider breakpoint="lg" collapsedWidth="0"><div className="admin-brand">代下单管理</div><Menu theme="dark" mode="inline" selectedKeys={[section]} onClick={(event) => setSection(event.key as Section)} items={[
-    { key: 'agent', icon: <RobotOutlined />, label: 'Order Agent' }, { key: 'dashboard', icon: <DashboardOutlined />, label: '概览' }, { key: 'orders', icon: <UnorderedListOutlined />, label: '订单管理' }, { key: 'products', icon: <AppstoreOutlined />, label: '销售商品' }, { key: 'variants', icon: <ShoppingOutlined />, label: '精确套餐' }, { key: 'catalog', icon: <DatabaseOutlined />, label: 'Manual Catalog' },
-  ]} /></Sider><Layout><Header className="admin-header"><Typography.Text strong>{({ agent: "McDonald's Order Agent", dashboard: '概览', orders: '订单管理', products: '销售商品', variants: '精确套餐', catalog: 'Manual Catalog' })[section]}</Typography.Text><Button type="text" icon={<LogoutOutlined />} onClick={logout}>退出</Button></Header><Content className="admin-content">{content}</Content></Layout></Layout>
+    { key: 'chat', icon: <RobotOutlined />, label: '对话下单' }, { key: 'history', icon: <UnorderedListOutlined />, label: '订单历史' }, { key: 'settings', icon: <SettingOutlined />, label: '设置' },
+    { type: 'divider' }, { key: 'legacy', icon: <RobotOutlined />, label: 'Legacy Agent' }, { key: 'dashboard', icon: <DashboardOutlined />, label: '概览' },
+    { key: 'orders', icon: <UnorderedListOutlined />, label: '订单管理' }, { key: 'products', icon: <AppstoreOutlined />, label: '销售商品' }, { key: 'variants', icon: <ShoppingOutlined />, label: '精确套餐' }, { key: 'catalog', icon: <DatabaseOutlined />, label: 'Manual Catalog' },
+  ]} /></Sider><Layout><Header className="admin-header"><Typography.Text strong>{({ chat: '对话下单', history: '订单历史', settings: '设置', legacy: 'Legacy Agent', dashboard: '概览', orders: '订单管理', products: '销售商品', variants: '精确套餐', catalog: 'Manual Catalog' })[section]}</Typography.Text><Button type="text" icon={<LogoutOutlined />} onClick={logout}>退出</Button></Header><Content className="admin-content">{content}</Content></Layout></Layout>
 }
