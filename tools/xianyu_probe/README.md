@@ -1,0 +1,117 @@
+# XianYu WebSocket Event Probe
+
+这个目录是独立的“闲鱼事件协议探针”。它只观察闲鱼 WebSocket 收到的 frame，用来确认真实账号在文字消息、拍下未付款、付款、付款后发消息、取消订单这些场景下会出现什么字段。
+
+它不会自动回复用户，不会修改闲鱼商品或订单，不会调用 McDonald's MCP，不会创建麦当劳订单，也不会支付。
+
+## 配置 Cookie
+
+不要把 Cookie 写进代码、日志或 Git。
+
+PowerShell：
+
+```powershell
+$env:XIANYU_COOKIE = '从浏览器复制的完整 Cookie'
+```
+
+可选：如果你本机已有 `cv-cat/XianYuApis`，并且希望尝试解析加密 payload，可以指定它的 JS 文件：
+
+```powershell
+$env:XIANYU_DECRYPT_JS = 'D:\path\to\XianYuApis\static\goofish_js_version_2.js'
+```
+
+没有 `XIANYU_DECRYPT_JS` 时，probe 仍会保存 WebSocket frame 外层结构，并把无法解析的 sync payload 记录为长度和 hash。
+
+## 启动 probe
+
+推荐使用项目后端虚拟环境：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\main.py
+```
+
+默认日志目录：
+
+```text
+.runtime/xianyu-probe/
+```
+
+你也可以指定目录：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\main.py --output-dir .runtime\xianyu-probe
+```
+
+## 测试 marker
+
+另开一个终端，在每个真实动作发生前后写入 marker：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\marker.py "STEP_1_TEXT_MESSAGE"
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\marker.py "STEP_2_ORDER_CREATED"
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\marker.py "STEP_3_ORDER_PAID"
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\marker.py "STEP_4_MESSAGE_AFTER_PAYMENT"
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\marker.py "STEP_5_ORDER_CANCELLED"
+```
+
+marker 会写入 `sanitized.jsonl`，格式类似：
+
+```json
+{"type":"TEST_MARKER","name":"STEP_3_ORDER_PAID","timestamp":"..."}
+```
+
+## 停止
+
+在 probe 终端按 `Ctrl+C`。
+
+## 日志文件
+
+- `.runtime/xianyu-probe/raw-local.jsonl`
+  - 本机调试用，保存更接近原始的 frame 结构。
+  - 已被 `.gitignore` 忽略，禁止提交。
+
+- `.runtime/xianyu-probe/sanitized.jsonl`
+  - 脱敏后的分析文件。
+  - Cookie、token、authorization、手机号、地址、昵称、用户 ID、订单/会话 ID 等会被脱敏或稳定 hash。
+  - 仍放在 `.runtime/` 下，默认也不会提交。
+
+控制台每收到事件只打印摘要：
+
+```text
+[EVENT #17]
+lwp: ...
+cid: hash_xxx
+likely_message: true/false
+keys:
+  - ...
+interesting fields:
+  - ...
+```
+
+不会把完整巨大 JSON 打到终端。
+
+## 分析事件
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\analyze_events.py
+```
+
+输出：
+
+```text
+.runtime/xianyu-probe/analysis.json
+.runtime/xianyu-probe/analysis.md
+```
+
+分析会按 marker 前后默认 10 秒分组，比较每一步附近出现了哪些事件、哪些字段新出现，重点保留真实存在的 `itemId`、`orderNo`、`tradeId`、`sku`、`amount`、`status`、`cid` 等字段。
+
+## 安全边界
+
+这个 probe 当前只是观察工具：
+
+- 不自动回复闲鱼用户
+- 不修改闲鱼商品 / 订单
+- 不调用 McDonald's MCP
+- 不创建麦当劳订单
+- 不打开支付链接
+- 不写入正式 BusinessOrder
