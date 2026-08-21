@@ -99,11 +99,13 @@ class XianyuTokenClient:
     def get_access_token(self) -> str:
         data_value = json.dumps({"appKey": APP_KEY_IM, "deviceId": self.device_id}, separators=(",", ":"))
         payload = parse.urlencode({"data": data_value}).encode("utf-8")
-        params = self._mtop_params("mtop.taobao.idlemessage.pc.login.token", data_value, spm_cnt="a21ybx.im.0.0")
-        url = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/?" + parse.urlencode(params)
-        response_json = self._post(url, payload)
-        if "ret" in response_json and any("令牌过期" in str(item) for item in response_json.get("ret", [])):
+        response_json: dict[str, Any] = {}
+        for _ in range(2):
+            params = self._mtop_params("mtop.taobao.idlemessage.pc.login.token", data_value, spm_cnt="a21ybx.im.0.0")
+            url = "https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.login.token/1.0/?" + parse.urlencode(params)
             response_json = self._post(url, payload)
+            if not ("ret" in response_json and any("令牌过期" in str(item) for item in response_json.get("ret", []))):
+                break
         token = ((response_json.get("data") or {}).get("accessToken")) if isinstance(response_json, dict) else None
         if not token:
             raise RuntimeError("Failed to obtain XianYu IM accessToken. Check XIANYU_COOKIE freshness.")
