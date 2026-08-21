@@ -10,11 +10,13 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 HASH_KEY_RE = re.compile(
-    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid)",
+    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid)",
     re.IGNORECASE,
 )
 TEXT_SECRET_RE = re.compile(r"(?i)(cookie|token|authorization|session|credential)=([^;&\s]+)")
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+GOOFISH_ID_RE = re.compile(r"^\d+@goofish$")
+LONG_NUMERIC_ID_RE = re.compile(r"^\d{12,}$")
 
 
 def stable_hash(value: Any, *, prefix: str = "hash") -> str:
@@ -24,12 +26,16 @@ def stable_hash(value: Any, *, prefix: str = "hash") -> str:
 
 
 def redact_scalar(value: Any, *, key: str | None = None) -> Any:
+    if key and HASH_KEY_RE.search(key) and value not in (None, ""):
+        return stable_hash(value)
+    if isinstance(value, int) and value >= 10**11:
+        return stable_hash(value)
     if value is None or isinstance(value, bool) or isinstance(value, (int, float)):
         return value
     text = str(value)
     if key and SENSITIVE_KEY_RE.search(key):
         return "[REDACTED]"
-    if key and HASH_KEY_RE.search(key):
+    if GOOFISH_ID_RE.match(text) or LONG_NUMERIC_ID_RE.match(text):
         return stable_hash(text)
     text = TEXT_SECRET_RE.sub(lambda match: f"{match.group(1)}=[REDACTED]", text)
     text = PHONE_RE.sub("[REDACTED_PHONE]", text)

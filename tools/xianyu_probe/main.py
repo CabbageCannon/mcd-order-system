@@ -34,6 +34,21 @@ IM_USER_AGENT = (
 )
 
 
+def load_local_env(path: str = ".env.xianyu.local") -> None:
+    env_path = Path(path)
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip('"').strip("'")
+        if key and key not in os.environ:
+            os.environ[key] = value
+
+
 def parse_cookie_string(cookie_string: str) -> dict[str, str]:
     cookie = SimpleCookie()
     cookie.load(cookie_string)
@@ -216,7 +231,10 @@ async def run_probe(args: argparse.Namespace) -> None:
     user_id = cookies.get("unb") or cookies.get("tracknick") or "unknown"
     device_id = os.environ.get("XIANYU_DEVICE_ID") or generate_device_id(user_id)
     client = XianyuTokenClient(cookies, device_id)
-    recorder = EventRecorder(Path(args.output_dir), decryptor=OptionalDecryptor(args.decrypt_js), print_events=not args.quiet)
+    decryptor = OptionalDecryptor(args.decrypt_js)
+    decryptor.run_compatibility_self_test()
+    decryptor.print_diagnostics()
+    recorder = EventRecorder(Path(args.output_dir), decryptor=decryptor, print_events=not args.quiet)
     headers = {
         "Cookie": cookie_header(cookies),
         "Host": "wss-goofish.dingtalk.com",
@@ -258,4 +276,5 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 if __name__ == "__main__":
+    load_local_env()
     asyncio.run(run_probe(build_parser().parse_args()))

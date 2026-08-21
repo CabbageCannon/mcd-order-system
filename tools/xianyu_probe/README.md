@@ -14,6 +14,22 @@ PowerShell：
 $env:XIANYU_COOKIE = '从浏览器复制的完整 Cookie'
 ```
 
+也可以复制项目根目录的示例文件：
+
+```powershell
+Copy-Item .env.xianyu.example .env.xianyu.local
+notepad .env.xianyu.local
+```
+
+然后只在 `.env.xianyu.local` 中填写：
+
+```text
+XIANYU_COOKIE=从浏览器复制的完整 Cookie
+XIANYU_DECRYPT_JS=.runtime/XianYuApis/static/goofish_js_version_2.js
+```
+
+`.env.xianyu.local` 已被 `.gitignore` 忽略，禁止提交。
+
 可选：如果你本机已有 `cv-cat/XianYuApis`，并且希望尝试解析加密 payload，可以指定它的 JS 文件：
 
 ```powershell
@@ -21,6 +37,18 @@ $env:XIANYU_DECRYPT_JS = 'D:\path\to\XianYuApis\static\goofish_js_version_2.js'
 ```
 
 没有 `XIANYU_DECRYPT_JS` 时，probe 仍会保存 WebSocket frame 外层结构，并把无法解析的 sync payload 记录为长度和 hash。
+
+启动时会打印脱敏诊断：
+
+```text
+XianYu decrypt diagnostics
+Decrypt JS: FOUND / NOT FOUND
+Node: FOUND / NOT FOUND
+decrypt export: FOUND / NOT FOUND
+compatibility self-test: PASS / FAIL
+```
+
+这些诊断不会打印 Cookie、token、payload、买家信息或订单 ID。
 
 ## 启动 probe
 
@@ -104,6 +132,23 @@ interesting fields:
 ```
 
 分析会按 marker 前后默认 10 秒分组，比较每一步附近出现了哪些事件、哪些字段新出现，重点保留真实存在的 `itemId`、`orderNo`、`tradeId`、`sku`、`amount`、`status`、`cid` 等字段。
+
+## 重新分析旧 raw-local
+
+如果修复了解密或解析逻辑，不需要重新跑真实订单，可以先重放旧日志：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\reanalyze_raw.py `
+  --decrypt-js .runtime\XianYuApis\static\goofish_js_version_2.js
+```
+
+输出不会覆盖旧文件：
+
+```text
+.runtime/xianyu-probe/sanitized-v2.jsonl
+.runtime/xianyu-probe/analysis-v2.json
+.runtime/xianyu-probe/analysis-v2.md
+```
 
 ## 安全边界
 

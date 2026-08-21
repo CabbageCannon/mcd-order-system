@@ -86,6 +86,7 @@ def compact_event(event: dict[str, Any]) -> dict[str, Any]:
         "cid": event.get("cid"),
         "sender_id": event.get("sender_id"),
         "likely_message": event.get("likely_message"),
+        "likely_trade_event": event.get("likely_trade_event"),
         "interesting_fields": event.get("interesting_fields") or {},
     }
 
@@ -114,7 +115,11 @@ def write_markdown(analysis: dict[str, Any], path: Path) -> None:
         lines.append(f"- New fields after marker: {', '.join(section['new_fields_after_marker']) or 'none'}")
         lines.append("")
         for event in section["events"]:
-            lines.append(f"- Event #{event.get('frame_index')} `{event.get('lwp')}` likely_message={event.get('likely_message')} cid={event.get('cid')}")
+            lines.append(
+                f"- Event #{event.get('frame_index')} `{event.get('lwp')}` "
+                f"likely_message={event.get('likely_message')} "
+                f"likely_trade_event={event.get('likely_trade_event')} cid={event.get('cid')}"
+            )
         lines.append("")
     path.write_text("\n".join(lines), encoding="utf-8")
 

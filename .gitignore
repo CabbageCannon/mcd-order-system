@@ -11,4 +11,4 @@ coverage/
 .runtime/xianyu-probe/
 tools/xianyu_probe/.env
 tools/xianyu_probe/*.env
-.env.xianyu*
+.env.xianyu.local
