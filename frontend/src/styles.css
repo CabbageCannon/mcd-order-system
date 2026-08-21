@@ -56,6 +56,9 @@ button, input, textarea { font: inherit; }
 .step-ok { color: #16a34a; margin-top: 3px; }
 .dot.failed { display: inline-block; width: 9px; height: 9px; margin: 6px 0 0 5px; border-radius: 50%; background: #dc2626; }
 .event-meta { display: flex; flex-wrap: wrap; gap: 10px; color: #6b7280; font-size: 12px; font-variant-numeric: tabular-nums; }
+.template-block { display: grid; gap: 8px; margin-top: 8px; }
+.template-block pre { overflow: auto; margin: 0; padding: 10px; border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; color: #111827; font-size: 12px; white-space: pre-wrap; }
+.draft-fields { display: flex; flex-wrap: wrap; gap: 6px; }
 .choice-group { display: grid; gap: 10px; }
 .choice-button { display: grid; gap: 4px; width: 100%; padding: 12px; border-radius: 8px; }
 .choice-button:hover, .choice-button.selected { border-color: #1677ff; background: #f0f6ff; }

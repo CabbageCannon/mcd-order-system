@@ -24,6 +24,7 @@ from app.models import AgentStatus, BusinessOrder, OrderEvent, ProductVariant, S
 from app.services.meal_matcher import MealCandidateMatcher, MealMatchResult
 from app.services.configuration_matcher import ConfigurationMatchResult, RoundChoiceMatcher, meal_detail_summary
 from app.services.orders import product_snapshot
+from app.services.store_matcher import StoreCandidateMatcher
 
 
 def utcnow() -> datetime:
@@ -77,6 +78,7 @@ class AgentOrderService:
         config: Settings = settings,
         meal_matcher: MealCandidateMatcher | None = None,
         configuration_matcher: RoundChoiceMatcher | None = None,
+        store_matcher: StoreCandidateMatcher | None = None,
         event_sink: Any | None = None,
     ) -> None:
         self.db = db
@@ -86,6 +88,7 @@ class AgentOrderService:
         self.config = config
         self.meal_matcher = meal_matcher or MealCandidateMatcher(config)
         self.configuration_matcher = configuration_matcher or RoundChoiceMatcher(config)
+        self.store_matcher = store_matcher or StoreCandidateMatcher(config)
         self.event_sink = event_sink
 
     def _order(self, order_id: int) -> BusinessOrder:
@@ -205,7 +208,7 @@ class AgentOrderService:
             raise BusinessError("VARIANT_NEEDS_CONFIRMATION", "无法唯一匹配闲鱼 SKU，请在后台选择精确套餐后重试。", 409)
         return ranked[0][1]
 
-    def create_agent_order(self, xianyu_order_no: str, xianyu_sale_price: int, raw_request: str, product_variant_id: int | None) -> BusinessOrder:
+    def create_agent_order(self, xianyu_order_no: str, xianyu_sale_price: int, raw_request: str, product_variant_id: int | None, parsed_intent: dict[str, Any] | None = None) -> BusinessOrder:
         variant = self._match_variant(raw_request, product_variant_id)
         product = self.db.get(SaleProduct, variant.sale_product_id)
         if not product or not product.is_active:
@@ -214,6 +217,7 @@ class AgentOrderService:
             public_token=secrets.token_urlsafe(32), xianyu_order_no=xianyu_order_no, sale_product_id=product.id, product_variant_id=variant.id,
             sale_price_snapshot=xianyu_sale_price, expected_cost_snapshot=variant.expected_cost, max_fulfillment_cost_snapshot=variant.max_fulfillment_cost,
             product_snapshot=product_snapshot(product, variant), raw_customer_request=raw_request, xianyu_sale_price=xianyu_sale_price,
+            parsed_customer_request=parsed_intent,
             agent_status=AgentStatus.RECEIVED.value, agent_trace=[],
         )
         self.db.add(order)
@@ -235,7 +239,7 @@ class AgentOrderService:
             parse_event = None
             if self.event_sink and not order.parsed_customer_request:
                 parse_event = self.event_sink.emit(
-                    "INTENT_PARSE_STARTED",
+                    "LLM_PARSE_STARTED",
                     "正在理解订单需求。",
                     order_id=order.id,
                     started_at=utcnow(),
@@ -243,7 +247,7 @@ class AgentOrderService:
                 )
             intent = order.parsed_customer_request or await self.parser.parse(order.raw_customer_request)
             if self.event_sink and parse_event is not None:
-                self.event_sink.complete_event(parse_event, "INTENT_PARSED", "已解析订单需求。")
+                self.event_sink.complete_event(parse_event, "LLM_PARSE_COMPLETED", "已解析订单需求。")
             if FACT_KEYS.intersection(intent):
                 raise BusinessError("LLM_FACT_INJECTION", "意图解析包含 ProductCode、价格或门店 ID 等 MCP 事实字段。", 400)
             if not intent.get("store_query"):
@@ -263,9 +267,37 @@ class AgentOrderService:
             if not order.resolved_store or not isinstance(order.resolved_store.get("selected"), dict):
                 store_result = await self._call_tool(order, "search_stores", search_context)
                 stores = _records(store_result, ("stores", "restaurants", "items", "data"))
-                if len(stores) != 1:
-                    return self._set(order, AgentStatus.NEEDS_STORE_CONFIRMATION, "STORE_NEEDS_CONFIRMATION", "门店候选不唯一，请管理员选择。", fields={"resolved_store": {"candidates": stores}})
-                order = self._set(order, AgentStatus.RESOLVING_MEAL, "STORE_RESOLVED", f"已确认门店：{_candidate_name(stores[0])}。", fields={"resolved_store": {"selected": stores[0], "candidates": stores}})
+                if len(stores) == 1:
+                    match = None
+                    selected_store = stores[0]
+                    match_data = {"decision": "AUTO", "method": "SINGLE", "confidence": 1.0, "margin": 1.0, "query": intent.get("store_query", "")}
+                else:
+                    match = await self.store_matcher.match(str(intent.get("store_query") or ""), stores)
+                    match_data = match.as_dict()
+                    selected_store = next((item for item in match.candidate_records if provider_store_code(item) == match.selected_store_code), None) if match.decision == "AUTO" else None
+                if self.event_sink:
+                    self.event_sink.emit(
+                        "STORE_MATCH_COMPLETED",
+                        "门店候选匹配已完成。",
+                        order_id=order.id,
+                        metadata=match_data,
+                    )
+                if not isinstance(selected_store, dict):
+                    return self._set(
+                        order,
+                        AgentStatus.NEEDS_STORE_CONFIRMATION,
+                        "STORE_NEEDS_CONFIRMATION",
+                        "门店候选不唯一，请管理员选择。",
+                        fields={"resolved_store": {"candidates": stores, "store_match": match_data}},
+                    )
+                order = self._set(
+                    order,
+                    AgentStatus.RESOLVING_MEAL,
+                    "STORE_RESOLVED",
+                    f"已自动确认门店：{_candidate_name(selected_store)}。",
+                    fields={"resolved_store": {"selected": selected_store, "candidates": stores, "store_match": match_data}},
+                    metadata=match_data,
+                )
             store = order.resolved_store["selected"]
             store_context = self._store_context(intent, store)
             if not order.resolved_items or not isinstance(order.resolved_items.get("selected_meal"), dict):

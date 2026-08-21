@@ -111,7 +111,7 @@ export interface ConversationMessage {
 
 export interface Conversation {
   id: number; title: string; active_order_id: number | null; created_at: string; updated_at: string
-  active_order: AgentOrder | null; messages: ConversationMessage[]; runs: AgentRun[]
+  active_order: AgentOrder | null; draft: Record<string, unknown>; messages: ConversationMessage[]; runs: AgentRun[]
 }
 
 export interface ConversationSummary {

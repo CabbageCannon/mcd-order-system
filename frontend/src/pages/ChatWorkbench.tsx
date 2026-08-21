@@ -56,6 +56,20 @@ const reloadOnEvents = new Set([
   'RUN_FAILED', 'WAITING_USER_CONFIRMATION',
 ])
 
+const strictTemplate = `闲鱼订单号: XY123456
+成交价: 35
+
+城市: 广州市
+门店: 五山
+套餐: 人气超值四件套随心选
+
+主食: 麦辣鸡腿堡
+小食: 中薯
+饮料: 中杯可乐
+
+特调: 可乐少冰; 汉堡去酱
+取餐方式: 店内取餐`
+
 function candidateCode(candidate: Record<string, unknown>, kind: 'store' | 'meal'): string {
   const keys = kind === 'store'
     ? ['storeCode', 'store_code', 'storeId', 'store_id', 'restaurantId']
@@ -266,10 +280,18 @@ function ChatPanel(props: {
       {conversation.messages.map((item) => <div key={item.id} className={`chat-message ${item.role === 'USER' ? 'user' : 'assistant'}`}>
         <div className="message-bubble">
           <Typography.Text>{item.content}</Typography.Text>
+          {typeof item.metadata.template === 'string' && <div className="template-block">
+            <pre>{item.metadata.template}</pre>
+            <Button size="small" icon={<CopyOutlined />} onClick={() => {
+              props.setComposer((current) => ({ ...current, content: String(item.metadata.template) }))
+              void navigator.clipboard.writeText(String(item.metadata.template))
+            }}>复制格式</Button>
+          </div>}
           <small>{new Date(item.created_at).toLocaleTimeString()}</small>
         </div>
       </div>)}
       {events.length > 0 && <AgentTimeline events={events} />}
+      {!activeOrder && <DraftInteraction conversation={conversation} sending={props.sending} action={props.action} />}
       {activeOrder && <OrderInteraction order={activeOrder} sending={props.sending} action={props.action} configurationSelections={props.configurationSelections} setConfigurationSelections={props.setConfigurationSelections} copyPickup={props.copyPickup} />}
     </div>
     <div className="composer">
@@ -291,10 +313,43 @@ function ChatPanel(props: {
       />
       <div className="composer-actions">
         <Typography.Text type="secondary">创建真实麦当劳订单前仍必须人工确认。</Typography.Text>
-        <Button type="primary" icon={<SendOutlined />} loading={props.sending} onClick={() => void props.sendMessage()}>发送</Button>
+        <Space>
+          <Button onClick={() => props.setComposer((current) => ({ ...current, content: strictTemplate }))}>严格格式</Button>
+          <Button type="primary" icon={<SendOutlined />} loading={props.sending} onClick={() => void props.sendMessage()}>发送</Button>
+        </Space>
       </div>
     </div>
   </div>
+}
+
+function DraftInteraction({ conversation, sending, action }: { conversation: Conversation; sending: boolean; action: (body: Record<string, unknown>) => Promise<void> }) {
+  const draft = conversation.draft || {}
+  const variantCandidates = candidates(draft, 'variant_candidates')
+  const pending = Array.isArray(draft.pending_fields) ? draft.pending_fields.map(String) : []
+  if (variantCandidates.length > 0) {
+    return <div className="assistant-card">
+      <div className="order-card-header"><span>请选择闲鱼 SKU</span><Tag color="orange">NEEDS_VARIANT_CONFIRMATION</Tag></div>
+      <div className="choice-group">
+        {variantCandidates.map((candidate) => {
+          const id = String(candidate.variant_id || '')
+          return <button key={id} className="choice-button" disabled={sending} onClick={() => void action({ action: 'select_variant', candidate_id: id })}>
+            <span>{String(candidate.display_name || candidate.variant_code || id)}</span>
+            <small>{String(candidate.sale_product || '')} · score {String(candidate.score || 0)}</small>
+          </button>
+        })}
+      </div>
+    </div>
+  }
+  if (pending.length > 0) {
+    return <div className="assistant-card">
+      <div className="order-card-header"><span>对话草稿</span><Tag color="blue">{String(draft.parse_mode || 'DRAFT')}</Tag></div>
+      <Typography.Text type="secondary">已记录的信息会保留，继续补充缺失字段即可。</Typography.Text>
+      <div className="draft-fields">
+        {pending.map((field) => <Tag key={field}>{field}</Tag>)}
+      </div>
+    </div>
+  }
+  return null
 }
 
 function AgentTimeline({ events }: { events: AgentEvent[] }) {

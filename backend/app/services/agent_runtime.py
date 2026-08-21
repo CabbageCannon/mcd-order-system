@@ -50,8 +50,14 @@ COMPLETE_STATUSES = {
 
 STEP_LABELS = {
     "INTENT_PARSE_STARTED": "理解订单需求",
+    "LLM_PARSE_STARTED": "自然语言解析",
+    "LLM_PARSE_COMPLETED": "自然语言解析",
+    "LLM_PARSE_FAILED": "自然语言解析",
+    "LLM_FALLBACK_ACTIVATED": "切换严格格式",
+    "STRICT_TEMPLATE_PARSED": "严格格式解析",
     "TOOL_STARTED": "调用 MCP",
     "MCP_TOOL_CALLED": "调用 MCP",
+    "STORE_MATCH_COMPLETED": "门店匹配",
     "STORE_RESOLVED": "确认门店",
     "MEAL_RESOLVED": "确认套餐",
     "CONFIGURATION_RESOLVED": "解析套餐配置",

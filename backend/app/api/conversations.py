@@ -40,8 +40,8 @@ def get_conversation(conversation_id: int, request: Request, db: Session = Depen
 
 
 @router.post("/{conversation_id}/messages")
-def post_message(conversation_id: int, body: ConversationMessageCreate, request: Request, db: Session = Depends(get_db), _: str = Depends(require_admin)):
-    return conversation_service(db, request).post_message(conversation_id, body)
+async def post_message(conversation_id: int, body: ConversationMessageCreate, request: Request, db: Session = Depends(get_db), _: str = Depends(require_admin)):
+    return await conversation_service(db, request).post_message(conversation_id, body)
 
 
 @router.post("/{conversation_id}/actions")

@@ -26,8 +26,23 @@ from app.services import agent_runtime as runtime_module
 from app.services.agent_orders import AgentOrderService
 from app.services.agent_runtime import AgentRunManager, PersistentAgentEventEmitter
 from app.services.conversations import ConversationService
+from app.services.order_intent import OrderIntentResolver
 import app.main as main_module
 from app.main import app
+
+
+class MinimalIntentParser:
+    async def parse(self, raw_request: str):
+        return {
+            "city": "广州市",
+            "store_query": "五山",
+            "meal_query": "四件套",
+            "main": "麦辣鸡腿堡",
+            "side": "中薯",
+            "drink": "中杯可乐",
+            "customizations": [],
+            "takeaway_type": "店内取餐",
+        }
 
 
 def auth_settings() -> Settings:
@@ -42,13 +57,14 @@ def auth_settings() -> Settings:
 
 
 def test_conversation_message_without_business_info_asks_in_chat(db):
-    service = ConversationService(db, FakeMcDonaldsMCPClient())
+    service = ConversationService(db, FakeMcDonaldsMCPClient(), intent_resolver=OrderIntentResolver(parser=MinimalIntentParser()))
     conversation = service.create_session()
-    response = service.post_message(conversation.id, ConversationMessageCreate(content="帮我点广州五山四件套"))
+    response = asyncio.run(service.post_message(conversation.id, ConversationMessageCreate(content="帮我点广州五山四件套")))
     assert response["run"] is None
     latest = db.scalars(select(ConversationMessage).where(ConversationMessage.conversation_id == conversation.id).order_by(ConversationMessage.id)).all()[-1]
     assert latest.type == "CONFIRMATION"
-    assert latest.metadata_json["missing"] == ["xianyu_order_no", "xianyu_sale_price"]
+    assert "xianyu_order_no" in latest.metadata_json["missing"]
+    assert "xianyu_sale_price" in latest.metadata_json["missing"]
 
 
 def test_conversation_message_creates_run_but_does_not_create_order_without_admin_confirm(db):
@@ -56,13 +72,22 @@ def test_conversation_message_creates_run_but_does_not_create_order_without_admi
     service = ConversationService(db, fake)
     conversation = service.create_session()
     variant = db.scalar(select(ProductVariant).where(ProductVariant.variant_code == "V1"))
-    response = service.post_message(
+    response = asyncio.run(service.post_message(
         conversation.id,
         ConversationMessageCreate(
-            content="闲鱼订单 XYCHAT001，卖 13 元，帮我在广州五山点麦金卡四件套，麦辣鸡腿堡，中薯，中杯可乐少冰。",
+            content="""闲鱼订单号: XYCHAT001
+成交价: 13
+城市: 广州市
+门店: 五山
+套餐: 麦金卡四件套
+主食: 麦辣鸡腿堡
+小食: 中薯
+饮料: 中杯可乐
+特调: 可乐少冰
+取餐方式: 店内取餐""",
             product_variant_id=variant.id,
         ),
-    )
+    ))
     assert response["run"]["status"] == AgentRunStatus.QUEUED
     saved = service.get_session(conversation.id)
     assert saved.active_order_id is not None
