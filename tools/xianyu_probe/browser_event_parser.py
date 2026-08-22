@@ -318,7 +318,7 @@ def summarize_accs_frame(frame: Any) -> dict[str, Any]:
         "itemId": first_value(extracted, "itemId"),
         "orderNo": first_value(extracted, "orderNo"),
         "tradeId": first_value(extracted, "tradeId"),
-        "message_text": first_value(extracted, "message_text") or first_value(extracted, "reminderContent"),
+        "message_text": first_value(extracted, "reminderContent") or first_value(extracted, "message_text"),
         "likely_message": bool(
             first_value(extracted, "message_text")
             or first_value(extracted, "reminderContent")
@@ -471,7 +471,7 @@ def build_observed_xianyu_events(summary: dict[str, Any]) -> list[ObservedXianyu
         "sender_id": summary.get("sender_id") or first_from_fields(combined, "sender_id"),
         "buyer_id": first_from_fields(combined, "buyer_id") or summary.get("sender_id") or first_from_fields(combined, "sender_id"),
         "item_id": summary.get("itemId") or first_from_fields(combined, "itemId"),
-        "item_title": first_from_fields(combined, "item_title"),
+        "item_title": preferred_item_title(values_from_fields(combined, "item_title")),
         "order_no": summary.get("orderNo") or first_from_fields(combined, "orderNo"),
         "order_id": summary.get("orderNo") or first_from_fields(combined, "orderNo"),
         "trade_id": summary.get("tradeId") or first_from_fields(combined, "tradeId"),
@@ -479,8 +479,8 @@ def build_observed_xianyu_events(summary: dict[str, Any]) -> list[ObservedXianyu
         "sale_price_cents": infer_sale_price_cents(values_from_fields(combined, "amount")),
         "raw_status": first_from_fields(combined, "raw_status") or first_from_fields(combined, "status"),
         "message_type": summary.get("message_type") or first_from_fields(combined, "message_type"),
-        "content_type": first_from_fields(combined, "content_type"),
-        "message_text": summary.get("message_text") or first_from_fields(combined, "message_text") or first_from_fields(combined, "reminderContent"),
+        "content_type": preferred_content_type(values_from_fields(combined, "content_type")),
+        "message_text": preferred_message_text(summary, combined),
         "source": source,
         "evidence": build_evidence(summary, combined),
     }
@@ -525,6 +525,28 @@ def values_from_fields(fields: dict[str, Any], key: str) -> list[Any]:
 
 def first_from_fields(fields: dict[str, Any], key: str) -> Any | None:
     values = values_from_fields(fields, key)
+    return values[0] if values else None
+
+
+def preferred_message_text(summary: dict[str, Any], fields: dict[str, Any]) -> Any | None:
+    return first_from_fields(fields, "reminderContent") or summary.get("message_text") or first_from_fields(fields, "message_text")
+
+
+def preferred_item_title(values: list[Any]) -> Any | None:
+    fallback = values[0] if values else None
+    for value in values:
+        if not isinstance(value, str):
+            continue
+        if ORDER_CREATED_RE.search(value) or ORDER_PAID_RE.search(value) or ORDER_CANCELLED_RE.search(value):
+            continue
+        return value
+    return fallback
+
+
+def preferred_content_type(values: list[Any]) -> Any | None:
+    for value in values:
+        if str(value) != "101":
+            return value
     return values[0] if values else None
 
 

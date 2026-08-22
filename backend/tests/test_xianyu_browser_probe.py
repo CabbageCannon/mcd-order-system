@@ -81,6 +81,24 @@ def test_url_query_ip_and_device_ids_are_removed():
     assert safe["umid"] == "[REDACTED]"
 
 
+def test_message_correlation_ids_are_hashed():
+    safe = redact({
+        "updateKey": "buyer:order:1_not_pay_seller",
+        "messageId": "msg-raw-id",
+        "msg_id": "msg-raw-id-2",
+        "taskId": "task-raw-id",
+        "correlationGroupId": "task-message",
+    })
+    rendered = json.dumps(safe, ensure_ascii=False)
+    assert "raw-id" not in rendered
+    assert "task-message" not in rendered
+    assert safe["updateKey"].startswith("hash_")
+    assert safe["messageId"].startswith("hash_")
+    assert safe["msg_id"].startswith("hash_")
+    assert safe["taskId"].startswith("hash_")
+    assert safe["correlationGroupId"].startswith("hash_")
+
+
 def test_arraybuffer_can_convert_to_base64_for_parser():
     node = shutil.which("node")
     if not node:
@@ -333,6 +351,61 @@ def test_reanalysis_decodes_stored_goofish_sync_push_data():
     assert observed["item_id"].startswith("hash_")
     assert observed["order_no"].startswith("hash_")
     assert observed["raw_status"] == "FAILED"
+
+
+def test_order_created_card_prefers_trade_text_and_real_item_title():
+    frame = {
+        "singleChatUserConversation": [{
+            "lastMessage": {
+                "message": {
+                    "extension": {
+                        "reminderContent": "[我已拍下，待付款]",
+                        "reminderTitle": "买家已拍下，待付款",
+                        "senderUserId": "buyer-1",
+                    },
+                    "content": {
+                        "contentType": 101,
+                        "custom": {
+                            "type": 26,
+                            "data": base64.b64encode(json.dumps({
+                                "contentType": 26,
+                                "dxCard": {
+                                    "item": {
+                                        "main": {
+                                            "exContent": {
+                                                "title": "我已拍下，待付款",
+                                                "button": {"text": "修改价格"},
+                                            }
+                                        }
+                                    }
+                                },
+                            }, ensure_ascii=False).encode("utf-8")).decode("ascii"),
+                        },
+                    },
+                    "cid": "cid-3",
+                },
+            },
+            "singleChatConversation": {
+                "extension": {
+                    "itemId": "item-3",
+                    "itemTitle": "测试商品真实标题",
+                    "orderId": "order-3",
+                },
+            },
+        }]
+    }
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "WS_MESSAGE",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "ws_url": "wss://wss-goofish.dingtalk.com/",
+        "payload": {"kind": "text", "text": json.dumps(frame, ensure_ascii=False), "byte_length": 1},
+    }
+    observed = normalize_browser_event(event)["summary"]["observed_events"][0]
+    assert observed["event_kind"] == "ORDER_CREATED_CANDIDATE"
+    assert observed["message_text"] == "[我已拍下，待付款]"
+    assert observed["item_title"] == "测试商品真实标题"
+    assert observed["content_type"] == 26
 
 
 def test_extension_does_not_send_xianyu_messages_or_mutate_orders():

@@ -11,7 +11,7 @@ SENSITIVE_KEY_RE = re.compile(
     re.IGNORECASE,
 )
 HASH_KEY_RE = re.compile(
-    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid|client[_-]?ip|ip$)",
+    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid|message[_-]?id|msg[_-]?id|task[_-]?id|material[_-]?id|source[_-]?id|biz[_-]?id|updatekey|correlationgroupid|client[_-]?ip|ip$)",
     re.IGNORECASE,
 )
 TEXT_SECRET_RE = re.compile(r"(?i)(cookie|token|authorization|session|credential)=([^;&\s]+)")
