@@ -69,7 +69,7 @@
    & "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --remote-allow-origins=http://127.0.0.1:9222
    ```
 
-3. 在这个 Chrome 里打开 `https://www.goofish.com/` 并进入消息页面。
+3. 在这个 Chrome 里打开 `https://www.goofish.com/im` 并进入消息页面。
 4. 启动 CDP 网络观察：
 
    ```powershell
@@ -77,14 +77,16 @@
    python tools\xianyu_probe\cdp_network_probe.py
    ```
 
-5. 让买家账号手动发送 `XIANYU_TEST_007`。
-6. 等 5-10 秒后按 `Ctrl+C` 停止脚本。
-7. 查看日志：
+5. 等终端显示 `attached page: 聊天_闲鱼`。
+6. 在 Chrome 里按 `Ctrl+R` 完全刷新闲鱼消息页。CDP 不会回放已经存在的 WebSocket，所以必须在 probe 启动后刷新一次。
+7. 刷新完成后，让买家账号手动发送 `XIANYU_TEST_007`。
+8. 等 5-10 秒后按 `Ctrl+C` 停止脚本。
+9. 查看日志：
 
    - `.runtime\xianyu-probe-cdp\raw-local.jsonl`
    - `.runtime\xianyu-probe-cdp\sanitized.jsonl`
 
-8. 生成分析：
+10. 生成分析：
 
    ```powershell
    python tools\xianyu_probe\analyze_events.py --input .runtime\xianyu-probe-cdp\sanitized.jsonl --output-dir .runtime\xianyu-probe-cdp

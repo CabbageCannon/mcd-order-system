@@ -377,7 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Passively observe XianYu page Network events through Chrome DevTools Protocol.")
     parser.add_argument("--host", default=DEFAULT_CDP_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_CDP_PORT)
-    parser.add_argument("--target-filter", default="goofish")
+    parser.add_argument("--target-filter", default="goofish.com/im")
     parser.add_argument("--output-dir", default=".runtime/xianyu-probe-cdp")
     parser.add_argument("--duration", type=int, default=0, help="Seconds to run. 0 means until Ctrl+C.")
     parser.add_argument("--quiet", action="store_true")
