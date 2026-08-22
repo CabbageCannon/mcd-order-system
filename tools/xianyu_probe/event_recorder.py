@@ -60,6 +60,10 @@ class EventRecorder:
         self.frame_index += 1
         normalized = normalize_browser_event(event)
         timestamp = normalized["event"].get("timestamp") or utc_timestamp()
+        local_raw: dict[str, Any] = {}
+        for key in ("request_post_data", "response_text", "payload"):
+            if key in event:
+                local_raw[key] = event.get(key)
         raw_record = {
             "type": "BROWSER_EVENT_RAW",
             "timestamp": timestamp,
@@ -67,6 +71,8 @@ class EventRecorder:
             "event": normalized["event"],
             "parsed": normalized["parsed"],
         }
+        if local_raw:
+            raw_record["local_raw"] = local_raw
         sanitized_record = {
             **normalized["summary"],
             "timestamp": timestamp,

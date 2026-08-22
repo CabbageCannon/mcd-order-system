@@ -30,16 +30,28 @@ TARGET_HTTP_HOSTS = {
     "h5api.m.goofish.com",
     "mtop.taobao.com",
 }
-TARGET_HTTP_KEY_RE = re.compile(r"(idlemessage|message|order|item)", re.IGNORECASE)
+TARGET_HTTP_KEY_RE = re.compile(r"(idlemessage|message|trade|order|detail|item|sku)", re.IGNORECASE)
 MESSAGE_TEXT_KEY_RE = re.compile(r"(text|messageText|reminderContent|detailNotice|summary|contentText)", re.IGNORECASE)
 CID_KEY_RE = re.compile(r"^(cid|conversationId|conversation|sessionId)$", re.IGNORECASE)
 SENDER_KEY_RE = re.compile(r"(senderUserId|senderId|buyerId|buyerUserId|peerUserId)", re.IGNORECASE)
-SPEC_KEY_RE = re.compile(r"(selected.*spec|selected.*prop|sku.*text|sku.*name|sku.*props?|specs?|specification|properties|propertyValues|propName|propValue)", re.IGNORECASE)
+SPEC_KEY_RE = re.compile(
+    r"(sku|skuId|skuInfo|skuText|skuName|spec|specs|specification|property|properties|prop|propId|propValue|propertyName|propertyValue|selected|selectedSku|selectedProperties|attr|attrs|attribute|attributes|variation|variant|model|规格|款式|型号)",
+    re.IGNORECASE,
+)
 PRICE_KEY_RE = re.compile(r"(salePrice|payAmount|paidAmount|actualAmount|actualPaid|orderAmount|totalAmount|price|amount|fee)", re.IGNORECASE)
 STATUS_KEY_RE = re.compile(r"(status|orderStatus|tradeStatus|payStatus|rawStatus|redReminder|reminderTitle|reminderContent|detailNotice|summary)", re.IGNORECASE)
 ORDER_CREATED_RE = re.compile(r"(拍下|待付款|待支付|未付款|等待买家付款|买家已拍下)", re.IGNORECASE)
 ORDER_PAID_RE = re.compile(r"(已付款|已支付|付款成功|买家已付款|待发货|待履约)", re.IGNORECASE)
 ORDER_CANCELLED_RE = re.compile(r"(取消|已取消|交易关闭|已关闭|关闭交易)", re.IGNORECASE)
+ORDER_FIELD_RE = re.compile(r"(order|trade|bizOrder|orderNo|orderId|tradeId|订单)", re.IGNORECASE)
+ITEM_FIELD_RE = re.compile(r"(item|auction|goods|product|宝贝|商品)", re.IGNORECASE)
+SKU_FIELD_RE = re.compile(r"(sku|skuId|skuInfo|skuText|skuName)", re.IGNORECASE)
+PROPERTY_FIELD_RE = re.compile(r"(spec|property|properties|prop|selected|attr|attribute|variation|variant|model|规格|款式|型号)", re.IGNORECASE)
+KNOWN_YUAN_PRICE_FIELDS = {
+    ("mtop.idle.trade.pc.message.headinfo", "soldprice"),
+    ("mtop.idle.trade.pc.message.headinfo", "price"),
+    ("ws_goofish", "payamount"),
+}
 
 
 class BrowserEventError(ValueError):
@@ -177,11 +189,13 @@ def parse_ws_message_event(event: dict[str, Any]) -> dict[str, Any]:
 def parse_http_response_event(event: dict[str, Any]) -> dict[str, Any]:
     text = event.get("response_text")
     raw_text = text if isinstance(text, str) else ""
+    request_summary = summarize_request_payload(event.get("request_post_data"))
     if len(raw_text.encode("utf-8")) > MAX_LOCAL_PAYLOAD_BYTES:
         return {
             "response_rejected": "payload_too_large",
             "response_length": len(raw_text),
             "response_sha256": sha256_hex(raw_text),
+            "request_contains": request_summary,
         }
     parsed = parse_json_or_text(raw_text)
     parsed = maybe_decode_embedded(parsed)
@@ -189,10 +203,69 @@ def parse_http_response_event(event: dict[str, Any]) -> dict[str, Any]:
         "endpoint": sanitize_url(str(event.get("endpoint") or "")) if event.get("endpoint") else None,
         "api_name": event.get("api_name"),
         "status": event.get("status"),
+        "request_contains": request_summary,
+        "response_contains": summarize_field_presence(parsed),
         "response_length": len(raw_text),
         "response_sha256": sha256_hex(raw_text) if raw_text else None,
         "business_fields": redact({**extract_interesting_fields(parsed), **extract_business_fields(parsed)}),
     }
+
+
+def summarize_request_payload(value: Any) -> dict[str, bool]:
+    parsed = parse_possible_payload(value)
+    return {
+        "orderId": contains_matching_key(parsed, ORDER_FIELD_RE),
+        "itemId": contains_matching_key(parsed, ITEM_FIELD_RE),
+        "skuId": contains_matching_key(parsed, SKU_FIELD_RE),
+    }
+
+
+def parse_possible_payload(value: Any) -> Any:
+    if not isinstance(value, str) or not value.strip():
+        return {}
+    parsed = parse_json_or_text(value)
+    if parsed is value:
+        return value
+    return maybe_decode_embedded(parsed)
+
+
+def contains_matching_key(value: Any, pattern: re.Pattern[str]) -> bool:
+    if isinstance(value, dict):
+        for key, item in value.items():
+            if pattern.search(str(key)):
+                return True
+            if contains_matching_key(item, pattern):
+                return True
+    elif isinstance(value, list):
+        return any(contains_matching_key(item, pattern) for item in value)
+    return False
+
+
+def summarize_field_presence(value: Any) -> dict[str, Any]:
+    paths = collect_field_paths(value)
+    return {
+        "order_fields": [path for path in paths if ORDER_FIELD_RE.search(path)][:40],
+        "item_fields": [path for path in paths if ITEM_FIELD_RE.search(path)][:40],
+        "sku_fields": [path for path in paths if SKU_FIELD_RE.search(path)][:40],
+        "property_fields": [path for path in paths if PROPERTY_FIELD_RE.search(path)][:40],
+    }
+
+
+def collect_field_paths(value: Any) -> list[str]:
+    paths: list[str] = []
+
+    def walk(node: Any, path: str = "") -> None:
+        if isinstance(node, dict):
+            for key, item in node.items():
+                child_path = f"{path}.{key}" if path else str(key)
+                paths.append(child_path)
+                walk(item, child_path)
+        elif isinstance(node, list):
+            for index, item in enumerate(node[:50]):
+                walk(item, f"{path}[{index}]")
+
+    walk(value)
+    return paths
 
 
 def decode_payload(payload: Any) -> dict[str, Any]:
@@ -443,6 +516,8 @@ def build_browser_summary(base: dict[str, Any], parsed: dict[str, Any]) -> dict[
     elif event_type == "HTTP_RESPONSE":
         summary.update({
             "business_fields": parsed.get("business_fields") or {},
+            "request_contains": parsed.get("request_contains") or {},
+            "response_contains": parsed.get("response_contains") or {},
             "response_length": parsed.get("response_length"),
             "response_sha256": parsed.get("response_sha256"),
         })
@@ -476,7 +551,7 @@ def build_observed_xianyu_events(summary: dict[str, Any]) -> list[ObservedXianyu
         "order_id": summary.get("orderNo") or first_from_fields(combined, "orderNo"),
         "trade_id": summary.get("tradeId") or first_from_fields(combined, "tradeId"),
         "selected_specs": normalize_selected_specs(values_from_fields(combined, "selected_properties") + values_from_fields(combined, "sku")),
-        "sale_price_cents": infer_sale_price_cents(values_from_fields(combined, "amount")),
+        "sale_price_cents": infer_sale_price_cents(summary, combined),
         "raw_status": first_from_fields(combined, "raw_status") or first_from_fields(combined, "status"),
         "message_type": summary.get("message_type") or first_from_fields(combined, "message_type"),
         "content_type": preferred_content_type(values_from_fields(combined, "content_type")),
@@ -585,27 +660,59 @@ def normalize_selected_specs(values: list[Any]) -> list[dict[str, Any]]:
     return specs[:20]
 
 
-def infer_sale_price_cents(values: list[Any]) -> int | None:
-    for value in values:
-        cents = parse_price_cents(value)
+def infer_sale_price_cents(summary: dict[str, Any], fields: dict[str, Any]) -> int | None:
+    source_api = str(summary.get("api_name") or classify_source(summary) or "")
+    for field_name in (
+        "soldPrice",
+        "salePrice",
+        "payAmount",
+        "paidAmount",
+        "actualAmount",
+        "actualPaid",
+        "orderAmount",
+        "totalAmount",
+        "price",
+        "amount",
+    ):
+        for value in values_from_fields(fields, field_name):
+            cents = parse_price(value, source_api=source_api, field_path=field_name)
+            if cents is not None:
+                return cents
+    for value in values_from_fields(fields, "amount"):
+        cents = parse_price(value, source_api=source_api, field_path="amount")
         if cents is not None:
             return cents
     return None
 
 
 def parse_price_cents(value: Any) -> int | None:
+    return parse_price(value, source_api="", field_path="")
+
+
+def parse_price(value: Any, *, source_api: str = "", field_path: str = "") -> int | None:
     if isinstance(value, bool) or value is None:
         return None
+    source_key = source_api.lower()
+    field_key = field_path.lower()
+    is_known_yuan = (source_key, field_key) in KNOWN_YUAN_PRICE_FIELDS
+    is_known_cents = any(token in field_key for token in ("cent", "cents", "amountcent", "amount_cent", "pricecent", "price_cent"))
     if isinstance(value, int):
         if not 0 < value < 10_000_000:
             return None
-        return value * 100 if value < 1_000 else value
+        if is_known_yuan:
+            return value * 100
+        if is_known_cents:
+            return value
+        return None
     if isinstance(value, float):
-        return int(round(value * 100)) if 0 < value < 100_000 else None
+        if not 0 < value < 100_000:
+            return None
+        return int(round(value * 100)) if is_known_yuan else None
     if isinstance(value, dict):
         for key in ("cent", "cents", "amountCent", "amount_cents", "value", "amount", "price"):
             if key in value:
-                cents = parse_price_cents(value.get(key))
+                next_path = f"{field_path}.{key}" if field_path else key
+                cents = parse_price(value.get(key), source_api=source_api, field_path=next_path)
                 if cents is not None:
                     return cents
         return None
@@ -614,9 +721,14 @@ def parse_price_cents(value: Any) -> int | None:
         match = re.search(r"￥?\s*(\d+(?:\.\d{1,2})?)\s*元?", text)
         if match:
             return int(round(float(match.group(1)) * 100))
+        if "." in text and re.fullmatch(r"\d+(?:\.\d{1,2})?", text):
+            return int(round(float(text) * 100))
         if text.isdigit():
             number = int(text)
-            return number if 0 < number < 10_000_000 else None
+            if is_known_yuan:
+                return number * 100
+            if is_known_cents:
+                return number if 0 < number < 10_000_000 else None
     return None
 
 

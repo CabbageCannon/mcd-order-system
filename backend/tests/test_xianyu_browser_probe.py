@@ -18,7 +18,7 @@ PROBE_DIR = ROOT / "tools" / "xianyu_probe"
 EXT_DIR = ROOT / "tools" / "xianyu_browser_probe"
 sys.path.insert(0, str(PROBE_DIR))
 
-from browser_event_parser import build_browser_summary, normalize_browser_event
+from browser_event_parser import build_browser_summary, normalize_browser_event, parse_price
 from browser_receiver import MAX_REQUEST_BYTES, build_server
 from redaction import redact, sanitize_url
 
@@ -408,27 +408,44 @@ def test_order_created_card_prefers_trade_text_and_real_item_title():
     assert observed["content_type"] == 26
 
 
-def test_small_integer_trade_price_is_treated_as_yuan():
-    frame = {
-        "singleChatConversation": {
-            "extension": {
-                "itemId": "item-4",
-                "itemTitle": "测试商品",
-                "orderId": "order-4",
-                "soldPrice": 2,
-            },
-        },
-        "reminderTitle": "买家已拍下，待付款",
+def test_headinfo_small_integer_price_is_treated_as_verified_yuan():
+    response = {
+        "data": {
+            "itemId": "item-4",
+            "title": "测试商品",
+            "orderId": "order-4",
+            "soldPrice": 2,
+            "orderStatusName": "买家拍下了宝贝，还没付款哦",
+        }
     }
     event = {
         "schema": "xianyu-browser-probe/v1",
-        "event_type": "WS_MESSAGE",
+        "event_type": "HTTP_RESPONSE",
         "timestamp": "2026-01-01T00:00:00+00:00",
-        "ws_url": "wss://wss-goofish.dingtalk.com/",
-        "payload": {"kind": "text", "text": json.dumps(frame, ensure_ascii=False), "byte_length": 1},
+        "endpoint": "https://h5api.m.goofish.com/h5/mtop.idle.trade.pc.message.headinfo/1.0/",
+        "api_name": "mtop.idle.trade.pc.message.headinfo",
+        "resource_type": "XHR",
+        "response_text": json.dumps(response, ensure_ascii=False),
     }
     observed = normalize_browser_event(event)["summary"]["observed_events"][0]
     assert observed["sale_price_cents"] == 200
+
+
+def test_source_aware_price_parsing_units():
+    assert parse_price(35, source_api="mtop.idle.trade.pc.message.headinfo", field_path="soldPrice") == 3500
+    assert parse_price(35.5, source_api="mtop.idle.trade.pc.message.headinfo", field_path="price") == 3550
+    assert parse_price(3500, source_api="unknown", field_path="amountCent") == 3500
+    assert parse_price(500, source_api="unknown", field_path="amount") is None
+
+
+def test_sha256_value_is_not_redacted_as_phone():
+    safe = redact({"payload_sha256": "0309f6435abcb744e8c5319d61bdf4d747c2005007f12345678901ab9afeb082"})
+    assert "[REDACTED_PHONE]" not in safe["payload_sha256"]
+
+
+def test_boolean_id_presence_flags_are_not_hashed():
+    safe = redact({"request_contains": {"orderId": False, "itemId": True, "skuId": False}})
+    assert safe["request_contains"] == {"orderId": False, "itemId": True, "skuId": False}
 
 
 def test_extension_does_not_send_xianyu_messages_or_mutate_orders():

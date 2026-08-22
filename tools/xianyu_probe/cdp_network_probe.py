@@ -40,8 +40,11 @@ BODY_HOSTS = {
 BODY_API_KEYWORDS = (
     "idlemessage",
     "message",
+    "trade",
     "order",
+    "detail",
     "item",
+    "sku",
 )
 ANALYTICS_HOST = "gm.mmstat.com"
 ANALYTICS_NAME = "xianyu.pc_im.chat_msgcard_exp"
@@ -170,6 +173,7 @@ class CdpTargetProbe:
         self.next_id = 0
         self.pending: dict[int, asyncio.Future[Any]] = {}
         self.ws_urls: dict[str, str] = {}
+        self.http_requests: dict[str, dict[str, Any]] = {}
         self.http_responses: dict[str, dict[str, Any]] = {}
         self.running = True
 
@@ -178,7 +182,7 @@ class CdpTargetProbe:
             raise RuntimeError("Python package 'websockets' is required. Use backend\\.venv\\Scripts\\python.exe if needed.")
         async with websockets.connect(self.target.websocket_url, max_size=None) as ws:
             reader = asyncio.create_task(self._reader(ws))
-            await self._send(ws, "Network.enable", {"maxPostDataSize": 0})
+            await self._send(ws, "Network.enable", {"maxPostDataSize": 65_536})
             await self._send(ws, "Runtime.enable")
             if self.print_events:
                 print(f"[CDP] attached {self.target.type}: {self.target.title or self.target.url}")
@@ -217,6 +221,8 @@ class CdpTargetProbe:
                 self._handle_ws_created(params)
             elif method == "Network.webSocketFrameReceived":
                 self._handle_ws_frame(params)
+            elif method == "Network.requestWillBeSent":
+                self._handle_request_will_be_sent(params)
             elif method == "Network.responseReceived":
                 self._handle_response_received(params)
             elif method == "Network.loadingFinished":
@@ -267,6 +273,21 @@ class CdpTargetProbe:
                 f"likely_message={record.get('likely_message')} text_match={'XIANYU_TEST_007' in str(message_text)}"
             )
 
+    def _handle_request_will_be_sent(self, params: dict[str, Any]) -> None:
+        request_id = str(params.get("requestId") or "")
+        request = params.get("request") if isinstance(params.get("request"), dict) else {}
+        url = str(request.get("url") or "")
+        if not request_id or not host_matches(url):
+            return
+        post_data = request.get("postData")
+        self.http_requests[request_id] = {
+            "url": url,
+            "method": str(request.get("method") or "GET"),
+            "resource_type": str(params.get("type") or ""),
+            "api_name": safe_api_name(url),
+            "post_data": post_data[:65_536] if isinstance(post_data, str) else "",
+        }
+
     def _handle_response_received(self, params: dict[str, Any]) -> None:
         request_id = str(params.get("requestId") or "")
         response = params.get("response") if isinstance(params.get("response"), dict) else {}
@@ -274,6 +295,9 @@ class CdpTargetProbe:
         resource_type = str(params.get("type") or "")
         if not host_matches(url):
             return
+        request_info = self.http_requests.get(request_id, {})
+        method = str(request_info.get("method") or "GET")
+        post_data = request_info.get("post_data") if isinstance(request_info.get("post_data"), str) else ""
         self.http_responses[request_id] = {
             "url": url,
             "status": response.get("status"),
@@ -281,6 +305,8 @@ class CdpTargetProbe:
             "api_name": safe_api_name(url),
             "body_allowed": should_fetch_body(url, resource_type),
             "analytics": is_analytics_beacon(url),
+            "method": method,
+            "post_data": post_data,
         }
         if is_analytics_beacon(url):
             self.recorder.record_browser_event({
@@ -291,7 +317,7 @@ class CdpTargetProbe:
                 "page_url": self.target.url,
                 "endpoint": sanitize_url(url),
                 "beacon_name": ANALYTICS_NAME,
-                "method": "GET",
+                "method": method,
                 "status": response.get("status"),
             })
             return
@@ -304,8 +330,9 @@ class CdpTargetProbe:
             "endpoint": sanitize_url(url),
             "api_name": safe_api_name(url),
             "resource_type": resource_type,
-            "method": "GET",
+            "method": method,
             "status": response.get("status"),
+            "request_post_data": post_data if should_fetch_body(url, resource_type) else "",
             "response_text": "",
         })
 
@@ -339,8 +366,9 @@ class CdpTargetProbe:
             "endpoint": sanitize_url(str(info["url"])),
             "api_name": info.get("api_name"),
             "resource_type": info.get("resource_type"),
-            "method": "GET",
+            "method": info.get("method") or "GET",
             "status": info.get("status"),
+            "request_post_data": info.get("post_data") or "",
             "response_text": body[:MAX_LOCAL_PAYLOAD_BYTES],
         })
 

@@ -45,17 +45,21 @@ def sanitize_url(value: str) -> str:
 
 
 def redact_scalar(value: Any, *, key: str | None = None) -> Any:
+    if value is None or isinstance(value, bool):
+        return value
     if key and ADDRESS_KEY_RE.search(key) and value not in (None, ""):
         return "[REDACTED_ADDRESS]"
     if key and HASH_KEY_RE.search(key) and value not in (None, ""):
         return stable_hash(value)
     if isinstance(value, int) and value >= 10**11:
         return stable_hash(value)
-    if value is None or isinstance(value, bool) or isinstance(value, (int, float)):
+    if isinstance(value, (int, float)):
         return value
     text = str(value)
     if key and SENSITIVE_KEY_RE.search(key):
         return "[REDACTED]"
+    if key and re.search(r"(sha256|sha_256|hash)$", key, re.IGNORECASE):
+        return text
     if GOOFISH_ID_RE.match(text) or LONG_NUMERIC_ID_RE.match(text):
         return stable_hash(text)
     if (key and URL_KEY_RE.search(key)) or text.startswith(("ws://", "wss://", "http://", "https://")):
