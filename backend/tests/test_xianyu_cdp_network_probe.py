@@ -38,6 +38,7 @@ def test_cdp_recognizes_old_goofish_websocket_too():
 
 def test_cdp_http_body_allowlist_is_message_order_item_only():
     assert should_fetch_body("https://mtop.taobao.com/h5/mtop.taobao.idlemessage.pc.list/1.0/?api=mtop.taobao.idlemessage.pc.list", "XHR")
+    assert should_fetch_body("https://h5api.m.goofish.com/h5/mtop.taobao.idlemessage.pc.session.sync/3.0/", "XHR")
     assert should_fetch_body("https://www.goofish.com/api/order/detail", "fetch")
     assert should_fetch_body("https://www.goofish.com/api/item/detail", "fetch")
     assert not should_fetch_body("https://www.goofish.com/api/user/profile", "fetch")

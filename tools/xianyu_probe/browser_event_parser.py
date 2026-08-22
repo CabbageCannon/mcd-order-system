@@ -6,7 +6,7 @@ import gzip
 import hashlib
 import json
 import re
-from typing import Any
+from typing import Any, TypedDict
 
 from event_summary import extract_interesting_fields, maybe_decode_embedded
 from redaction import redact, sanitize_url, stable_hash
@@ -27,16 +27,45 @@ ALLOWED_EVENT_TYPES = {
 }
 TARGET_HTTP_HOSTS = {
     "www.goofish.com",
+    "h5api.m.goofish.com",
     "mtop.taobao.com",
 }
 TARGET_HTTP_KEY_RE = re.compile(r"(idlemessage|message|order|item)", re.IGNORECASE)
 MESSAGE_TEXT_KEY_RE = re.compile(r"(text|messageText|reminderContent|detailNotice|summary|contentText)", re.IGNORECASE)
 CID_KEY_RE = re.compile(r"^(cid|conversationId|conversation|sessionId)$", re.IGNORECASE)
 SENDER_KEY_RE = re.compile(r"(senderUserId|senderId|buyerId|buyerUserId|peerUserId)", re.IGNORECASE)
+SPEC_KEY_RE = re.compile(r"(selected.*spec|selected.*prop|sku.*text|sku.*name|sku.*props?|specs?|specification|properties|propertyValues|propName|propValue)", re.IGNORECASE)
+PRICE_KEY_RE = re.compile(r"(salePrice|payAmount|paidAmount|actualAmount|actualPaid|orderAmount|totalAmount|price|amount|fee)", re.IGNORECASE)
+STATUS_KEY_RE = re.compile(r"(status|orderStatus|tradeStatus|payStatus|rawStatus|redReminder|reminderTitle|reminderContent|detailNotice|summary)", re.IGNORECASE)
+ORDER_CREATED_RE = re.compile(r"(拍下|待付款|待支付|未付款|等待买家付款|买家已拍下)", re.IGNORECASE)
+ORDER_PAID_RE = re.compile(r"(已付款|已支付|付款成功|买家已付款|待发货|待履约)", re.IGNORECASE)
+ORDER_CANCELLED_RE = re.compile(r"(取消|已取消|交易关闭|已关闭|关闭交易)", re.IGNORECASE)
 
 
 class BrowserEventError(ValueError):
     pass
+
+
+class ObservedXianyuEvent(TypedDict, total=False):
+    event_kind: str
+    timestamp: str
+    message_id: str
+    cid: str
+    sender_id: str
+    buyer_id: str
+    item_id: str
+    item_title: str
+    order_no: str
+    order_id: str
+    trade_id: str
+    selected_specs: list[dict[str, Any]]
+    sale_price_cents: int
+    raw_status: Any
+    message_type: Any
+    content_type: Any
+    message_text: str
+    source: str
+    evidence: dict[str, Any]
 
 
 def sha256_hex(value: str | bytes) -> str:
@@ -159,7 +188,7 @@ def parse_http_response_event(event: dict[str, Any]) -> dict[str, Any]:
         "status": event.get("status"),
         "response_length": len(raw_text),
         "response_sha256": sha256_hex(raw_text) if raw_text else None,
-        "business_fields": redact(extract_interesting_fields(parsed)),
+        "business_fields": redact({**extract_interesting_fields(parsed), **extract_business_fields(parsed)}),
     }
 
 
@@ -329,14 +358,22 @@ def extract_business_fields(value: Any) -> dict[str, list[Any]]:
                     add("orderNo", item)
                 elif key_text in {"tradeId", "trade_id"}:
                     add("tradeId", item)
+                elif key_text in {"messageId", "message_id", "messageUuid", "msgId"}:
+                    add("message_id", item)
+                elif key_text in {"buyerId", "buyerUserId", "peerUserId"}:
+                    add("buyer_id", item)
                 elif key_text in {"sku", "skuId", "skuText"}:
                     add("sku", item)
-                elif key_text in {"selectedProperties", "properties", "propertyValues"}:
+                elif key_text in {"contentType"}:
+                    add("content_type", item)
+                    add("message_type", item)
+                elif key_text in {"selectedProperties", "properties", "propertyValues"} or SPEC_KEY_RE.search(key_text):
                     add("selected_properties", item)
-                elif key_text in {"amount", "price", "payAmount"}:
+                elif key_text in {"amount", "price", "payAmount"} or PRICE_KEY_RE.search(key_text):
                     add("amount", item)
-                elif key_text in {"status", "orderStatus", "tradeStatus", "payStatus"}:
+                elif key_text in {"status", "orderStatus", "tradeStatus", "payStatus"} or STATUS_KEY_RE.search(key_text):
                     add("status", item)
+                    add("raw_status", item)
                 elif key_text in {"reminderTitle"}:
                     add("reminderTitle", item)
                 elif key_text in {"reminderContent", "reminderNotice"}:
@@ -406,4 +443,166 @@ def build_browser_summary(base: dict[str, Any], parsed: dict[str, Any]) -> dict[
         })
     elif event_type == "ANALYTICS_BEACON":
         summary["analytics_beacon"] = parsed.get("analytics_beacon")
+    summary["observed_events"] = build_observed_xianyu_events(summary)
     return redact(summary)
+
+
+def build_observed_xianyu_events(summary: dict[str, Any]) -> list[ObservedXianyuEvent]:
+    event_type = summary.get("event_type")
+    if event_type not in {"WS_MESSAGE", "HTTP_RESPONSE"}:
+        return []
+    fields = summary.get("business_fields") if isinstance(summary.get("business_fields"), dict) else {}
+    interesting = summary.get("interesting_fields") if isinstance(summary.get("interesting_fields"), dict) else {}
+    combined = {**interesting, **fields}
+    event_kind = classify_observed_event(summary, combined)
+    if event_kind == "UNKNOWN" and not combined:
+        return []
+    source = classify_source(summary)
+    observed: ObservedXianyuEvent = {
+        "event_kind": event_kind,
+        "timestamp": summary.get("timestamp"),
+        "message_id": first_from_fields(combined, "message_id"),
+        "cid": summary.get("cid") or first_from_fields(combined, "cid"),
+        "sender_id": summary.get("sender_id") or first_from_fields(combined, "sender_id"),
+        "buyer_id": first_from_fields(combined, "buyer_id") or summary.get("sender_id") or first_from_fields(combined, "sender_id"),
+        "item_id": summary.get("itemId") or first_from_fields(combined, "itemId"),
+        "item_title": first_from_fields(combined, "item_title"),
+        "order_no": summary.get("orderNo") or first_from_fields(combined, "orderNo"),
+        "order_id": summary.get("orderNo") or first_from_fields(combined, "orderNo"),
+        "trade_id": summary.get("tradeId") or first_from_fields(combined, "tradeId"),
+        "selected_specs": normalize_selected_specs(values_from_fields(combined, "selected_properties") + values_from_fields(combined, "sku")),
+        "sale_price_cents": infer_sale_price_cents(values_from_fields(combined, "amount")),
+        "raw_status": first_from_fields(combined, "raw_status") or first_from_fields(combined, "status"),
+        "message_type": summary.get("message_type") or first_from_fields(combined, "message_type"),
+        "content_type": first_from_fields(combined, "content_type"),
+        "message_text": summary.get("message_text") or first_from_fields(combined, "message_text") or first_from_fields(combined, "reminderContent"),
+        "source": source,
+        "evidence": build_evidence(summary, combined),
+    }
+    return [drop_empty(observed)]
+
+
+def classify_source(summary: dict[str, Any]) -> str:
+    ws_url = str(summary.get("ws_url") or "")
+    if "wss-goofish.dingtalk.com" in ws_url:
+        return "WS_GOOFISH"
+    if summary.get("event_type") == "HTTP_RESPONSE":
+        return "MTOP"
+    if summary.get("is_accs"):
+        return "WS_ACCS"
+    return "UNKNOWN"
+
+
+def classify_observed_event(summary: dict[str, Any], fields: dict[str, Any]) -> str:
+    haystack = json.dumps({
+        "message_text": summary.get("message_text"),
+        "fields": fields,
+    }, ensure_ascii=False, default=str)
+    if ORDER_PAID_RE.search(haystack):
+        return "ORDER_PAID_CANDIDATE"
+    if ORDER_CREATED_RE.search(haystack):
+        return "ORDER_CREATED_CANDIDATE"
+    if ORDER_CANCELLED_RE.search(haystack):
+        return "ORDER_CANCELLED_CANDIDATE"
+    if any(key in fields for key in ("orderNo", "tradeId", "amount", "status")):
+        return "TRADE_CARD"
+    if summary.get("message_text") or "reminderContent" in fields or "message_text" in fields:
+        return "MESSAGE"
+    return "UNKNOWN"
+
+
+def values_from_fields(fields: dict[str, Any], key: str) -> list[Any]:
+    value = fields.get(key)
+    if value is None:
+        return []
+    return value if isinstance(value, list) else [value]
+
+
+def first_from_fields(fields: dict[str, Any], key: str) -> Any | None:
+    values = values_from_fields(fields, key)
+    return values[0] if values else None
+
+
+def normalize_selected_specs(values: list[Any]) -> list[dict[str, Any]]:
+    specs: list[dict[str, Any]] = []
+
+    def add(name: Any, value: Any, *, source_key: str = "") -> None:
+        if value in (None, "", [], {}):
+            return
+        record = {"name": str(name or source_key or "spec"), "value": value}
+        marker = json.dumps(record, ensure_ascii=False, sort_keys=True, default=str)
+        if marker not in {json.dumps(item, ensure_ascii=False, sort_keys=True, default=str) for item in specs}:
+            specs.append(record)
+
+    def walk(node: Any, source_key: str = "") -> None:
+        if isinstance(node, dict):
+            name = node.get("name") or node.get("propName") or node.get("propertyName") or node.get("title") or node.get("key")
+            value = node.get("value") or node.get("propValue") or node.get("propertyValue") or node.get("text")
+            if name or value:
+                add(name or source_key, value if value is not None else node, source_key=source_key)
+            for key, item in node.items():
+                if SPEC_KEY_RE.search(str(key)):
+                    walk(item, str(key))
+        elif isinstance(node, list):
+            for item in node:
+                walk(item, source_key)
+        elif isinstance(node, str):
+            parsed = parse_json_or_text(node)
+            if parsed is not node:
+                walk(parsed, source_key)
+            elif node.strip():
+                add(source_key or "spec", node.strip(), source_key=source_key)
+
+    for value in values:
+        walk(value)
+    return specs[:20]
+
+
+def infer_sale_price_cents(values: list[Any]) -> int | None:
+    for value in values:
+        cents = parse_price_cents(value)
+        if cents is not None:
+            return cents
+    return None
+
+
+def parse_price_cents(value: Any) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if 0 < value < 10_000_000 else None
+    if isinstance(value, float):
+        return int(round(value * 100)) if 0 < value < 100_000 else None
+    if isinstance(value, dict):
+        for key in ("cent", "cents", "amountCent", "amount_cents", "value", "amount", "price"):
+            if key in value:
+                cents = parse_price_cents(value.get(key))
+                if cents is not None:
+                    return cents
+        return None
+    if isinstance(value, str):
+        text = value.strip().replace(",", "")
+        match = re.search(r"￥?\s*(\d+(?:\.\d{1,2})?)\s*元?", text)
+        if match:
+            return int(round(float(match.group(1)) * 100))
+        if text.isdigit():
+            number = int(text)
+            return number if 0 < number < 10_000_000 else None
+    return None
+
+
+def build_evidence(summary: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    keys = sorted(fields.keys())
+    return {
+        "event_type": summary.get("event_type"),
+        "ws_url": summary.get("ws_url"),
+        "endpoint": summary.get("endpoint"),
+        "api_name": summary.get("api_name"),
+        "payload_sha256": summary.get("payload_sha256"),
+        "payload_length": summary.get("payload_length"),
+        "field_keys": keys,
+    }
+
+
+def drop_empty(value: ObservedXianyuEvent) -> ObservedXianyuEvent:
+    return ObservedXianyuEvent({key: item for key, item in value.items() if item not in (None, "", [], {})})

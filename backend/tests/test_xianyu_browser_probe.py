@@ -225,6 +225,76 @@ def test_incoming_accs_message_extracts_real_fields():
     assert summary["itemId"].startswith("hash_")
 
 
+def test_wss_goofish_trade_message_normalizes_observed_event():
+    frame = {
+        "singleChatUserConversation": [{
+            "lastMessage": {
+                "message": {
+                    "extension": {
+                        "reminderContent": "XIANYU_TEST_007",
+                        "senderUserId": "buyer-1",
+                        "reminderTitle": "买家已拍下，待付款",
+                    },
+                    "messageId": "msg-1",
+                    "content": {
+                        "contentType": 101,
+                        "custom": {"summary": "XIANYU_TEST_007"},
+                    },
+                    "cid": "cid-1",
+                }
+            },
+            "singleChatConversation": {
+                "extension": {
+                    "itemId": "item-1",
+                    "itemTitle": "麦当劳代下单",
+                    "orderId": "order-1",
+                    "selectedProperties": [
+                        {"name": "主食", "value": "板烧鸡腿堡"},
+                        {"name": "小食组合", "value": "薯条+麦辣鸡翅"},
+                    ],
+                    "payAmount": "35.00",
+                },
+                "cid": "cid-1",
+            },
+        }]
+    }
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "WS_MESSAGE",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "ws_url": "wss://wss-goofish.dingtalk.com/",
+        "is_accs": False,
+        "payload": {"kind": "text", "text": json.dumps(frame, ensure_ascii=False), "byte_length": 1},
+    }
+    summary = normalize_browser_event(event)["summary"]
+    observed = summary["observed_events"][0]
+    assert observed["source"] == "WS_GOOFISH"
+    assert observed["event_kind"] == "ORDER_CREATED_CANDIDATE"
+    assert observed["message_text"] == "XIANYU_TEST_007"
+    assert observed["cid"].startswith("hash_")
+    assert observed["buyer_id"].startswith("hash_")
+    assert observed["item_id"].startswith("hash_")
+    assert observed["order_no"].startswith("hash_")
+    assert observed["sale_price_cents"] == 3500
+    assert observed["selected_specs"]
+
+
+def test_wss_goofish_paid_and_cancelled_are_candidates_only():
+    for text, expected in (
+        ("买家已付款", "ORDER_PAID_CANDIDATE"),
+        ("交易关闭", "ORDER_CANCELLED_CANDIDATE"),
+    ):
+        event = {
+            "schema": "xianyu-browser-probe/v1",
+            "event_type": "WS_MESSAGE",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "ws_url": "wss://wss-goofish.dingtalk.com/",
+            "payload": {"kind": "text", "text": json.dumps({"reminderContent": text}), "byte_length": 1},
+        }
+        observed = normalize_browser_event(event)["summary"]["observed_events"][0]
+        assert observed["event_kind"] == expected
+
+
 def test_extension_does_not_send_xianyu_messages_or_mutate_orders():
     source = "\n".join(path.read_text(encoding="utf-8") for path in EXT_DIR.glob("*.js"))
     assert ".send(" not in source.replace("XMLHttpRequest.prototype.send", "")

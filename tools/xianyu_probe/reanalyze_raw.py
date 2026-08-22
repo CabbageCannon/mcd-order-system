@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from analyze_events import analyze, write_markdown
+from browser_event_parser import build_browser_summary
 from event_summary import OptionalDecryptor, build_summary, maybe_decode_embedded
 from redaction import redact
 
@@ -52,6 +53,14 @@ def reanalyze(args: argparse.Namespace) -> dict[str, Any]:
     sanitized_rows: list[dict[str, Any]] = []
     raw_rows = load_jsonl(raw_path)
     for index, row in enumerate(raw_rows, start=1):
+        if row.get("type") == "BROWSER_EVENT_RAW":
+            event = row.get("event") if isinstance(row.get("event"), dict) else {}
+            parsed = row.get("parsed") if isinstance(row.get("parsed"), dict) else {}
+            summary = build_browser_summary(event, parsed)
+            summary["timestamp"] = str(row.get("timestamp") or summary.get("timestamp") or "")
+            summary["frame_index"] = int(row.get("frame_index") or index)
+            sanitized_rows.append(redact(summary))
+            continue
         if row.get("type") != "WS_FRAME_RAW":
             continue
         frame = row.get("frame")
@@ -75,6 +84,7 @@ def reanalyze(args: argparse.Namespace) -> dict[str, Any]:
     result["raw_input"] = str(raw_path)
     result["sanitized_output"] = str(sanitized_path)
     result["frames_reanalyzed"] = len([row for row in sanitized_rows if row.get("type") == "WS_FRAME"])
+    result["browser_events_reanalyzed"] = len([row for row in sanitized_rows if row.get("type") == "BROWSER_EVENT"])
     result["payload_candidates"] = sum(int(row.get("payload_candidate_count") or 0) for row in sanitized_rows if row.get("type") == "WS_FRAME")
     result["likely_trade_events"] = sum(1 for row in sanitized_rows if row.get("type") == "WS_FRAME" and row.get("likely_trade_event"))
     result["likely_messages"] = sum(1 for row in sanitized_rows if row.get("type") == "WS_FRAME" and row.get("likely_message"))

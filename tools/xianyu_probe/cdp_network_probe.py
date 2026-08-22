@@ -34,6 +34,7 @@ DISCOVERY_HOST_SUFFIXES = (
 )
 BODY_HOSTS = {
     "www.goofish.com",
+    "h5api.m.goofish.com",
     "mtop.taobao.com",
 }
 BODY_API_KEYWORDS = (
