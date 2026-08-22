@@ -355,7 +355,7 @@ async def run_probe(args: argparse.Namespace) -> None:
     targets = discover_targets(args.host, args.port, args.target_filter)
     if not targets:
         print("No matching Chrome DevTools targets found.")
-        print("请先关闭所有 Chrome，然后用 README 里的命令以 --remote-debugging-port=9222 启动 Chrome，并打开闲鱼消息页。")
+        print("请先用 tools\\xianyu_probe\\start_cdp_chrome.ps1 启动调试 Chrome，并打开闲鱼消息页。")
         return
     output_dir = Path(args.output_dir)
     recorder = EventRecorder(output_dir, print_events=not args.quiet)
@@ -392,7 +392,8 @@ def main() -> None:
         asyncio.run(run_probe(args))
     except urllib.error.URLError:
         print("Cannot connect to Chrome DevTools at http://127.0.0.1:9222")
-        print("请先按 README 用 --remote-debugging-port=9222 启动 Chrome。")
+        print("通常原因：已有 Chrome 正在运行，新启动参数被旧进程吞掉了。")
+        print("请运行：powershell -ExecutionPolicy Bypass -File tools\\xianyu_probe\\start_cdp_chrome.ps1")
         sys.exit(2)
 
 

@@ -48,6 +48,17 @@
 1. 关闭所有 Chrome 窗口。
 2. 用 PowerShell 启动带本机调试端口的 Chrome：
 
+   推荐直接运行本项目脚本：
+
+   ```powershell
+   cd D:\麦当劳代下单项目
+   powershell -ExecutionPolicy Bypass -File tools\xianyu_probe\start_cdp_chrome.ps1
+   ```
+
+   这个脚本默认使用独立 Chrome 调试配置目录 `.runtime\chrome-cdp-profile`，不会关闭或改动你平时使用的 Chrome。缺点是新窗口可能需要重新登录闲鱼。
+
+   也可以手动启动：
+
    ```powershell
    & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --remote-allow-origins=http://127.0.0.1:9222
    ```
