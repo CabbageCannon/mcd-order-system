@@ -108,7 +108,7 @@ def should_fetch_body(url: str, resource_type: str = "") -> bool:
     haystack = f"{hostname} {parts.path} {safe_api_name(url)}".lower()
     if not any(keyword in haystack for keyword in BODY_API_KEYWORDS):
         return False
-    if resource_type and resource_type.lower() not in {"xhr", "fetch", "other"}:
+    if resource_type and resource_type.lower() not in {"xhr", "fetch", "script", "other"}:
         return False
     return True
 
@@ -303,6 +303,7 @@ class CdpTargetProbe:
             "page_url": self.target.url,
             "endpoint": sanitize_url(url),
             "api_name": safe_api_name(url),
+            "resource_type": resource_type,
             "method": "GET",
             "status": response.get("status"),
             "response_text": "",
@@ -337,6 +338,7 @@ class CdpTargetProbe:
             "page_url": self.target.url,
             "endpoint": sanitize_url(str(info["url"])),
             "api_name": info.get("api_name"),
+            "resource_type": info.get("resource_type"),
             "method": "GET",
             "status": info.get("status"),
             "response_text": body[:MAX_LOCAL_PAYLOAD_BYTES],

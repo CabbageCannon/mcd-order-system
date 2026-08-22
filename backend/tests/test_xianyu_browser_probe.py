@@ -18,7 +18,7 @@ PROBE_DIR = ROOT / "tools" / "xianyu_probe"
 EXT_DIR = ROOT / "tools" / "xianyu_browser_probe"
 sys.path.insert(0, str(PROBE_DIR))
 
-from browser_event_parser import normalize_browser_event
+from browser_event_parser import build_browser_summary, normalize_browser_event
 from browser_receiver import MAX_REQUEST_BYTES, build_server
 from redaction import redact, sanitize_url
 
@@ -293,6 +293,46 @@ def test_wss_goofish_paid_and_cancelled_are_candidates_only():
         }
         observed = normalize_browser_event(event)["summary"]["observed_events"][0]
         assert observed["event_kind"] == expected
+
+
+def test_reanalysis_decodes_stored_goofish_sync_push_data():
+    decoded = {
+        "sessionId": "cid-2",
+        "operation": {
+            "content": {"contentType": 8},
+            "sessionInfo": {
+                "extensions": {
+                    "itemId": "item-2",
+                    "itemTitle": "测试商品",
+                    "orderId": "order-2",
+                    "status": "FAILED",
+                },
+            },
+        },
+    }
+    encoded = base64.b64encode(json.dumps(decoded, ensure_ascii=False).encode("utf-8")).decode("ascii")
+    summary = build_browser_summary(
+        {
+            "event_type": "WS_MESSAGE",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "ws_url": "wss://wss-goofish.dingtalk.com/",
+            "source": "CDP_NETWORK:page",
+        },
+        {
+            "frame": {
+                "lwp": "/s/para",
+                "body": {"syncPushPackage": {"data": [{"bizType": 370, "objectType": 370000, "data": encoded}]}},
+            },
+            "summary": {},
+        },
+    )
+    observed = summary["observed_events"][0]
+    assert observed["event_kind"] == "TRADE_CARD"
+    assert observed["source"] == "WS_GOOFISH"
+    assert observed["cid"].startswith("hash_")
+    assert observed["item_id"].startswith("hash_")
+    assert observed["order_no"].startswith("hash_")
+    assert observed["raw_status"] == "FAILED"
 
 
 def test_extension_does_not_send_xianyu_messages_or_mutate_orders():

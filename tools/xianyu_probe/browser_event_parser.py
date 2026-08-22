@@ -113,6 +113,7 @@ def normalize_browser_event(event: dict[str, Any]) -> dict[str, Any]:
         "direction": event.get("direction"),
         "endpoint": event.get("endpoint"),
         "api_name": event.get("api_name"),
+        "resource_type": event.get("resource_type"),
         "status": event.get("status"),
         "beacon_name": event.get("beacon_name"),
         "method": event.get("method"),
@@ -161,6 +162,8 @@ def parse_ws_message_event(event: dict[str, Any]) -> dict[str, Any]:
     if isinstance(frame, dict):
         frame["decodedData"] = maybe_decode_embedded(decode_accs_data(frame))
         frame["decodedExtHeader"] = decode_ext_headers(frame)
+        if "wss-goofish.dingtalk.com" in str(event.get("ws_url") or ""):
+            frame = maybe_decode_embedded(frame)
     summary = summarize_accs_frame(frame)
     return {
         "payload_kind": decoded_payload.get("kind"),
@@ -417,6 +420,8 @@ def build_browser_summary(base: dict[str, Any], parsed: dict[str, Any]) -> dict[
     }
     if event_type == "WS_MESSAGE":
         frame_summary = ((parsed.get("summary") or {}) if isinstance(parsed, dict) else {})
+        if "wss-goofish.dingtalk.com" in str(base.get("ws_url") or "") and isinstance(parsed.get("frame"), dict):
+            frame_summary = summarize_accs_frame(maybe_decode_embedded(parsed["frame"]))
         summary.update({
             "protocol": frame_summary.get("protocol"),
             "frame_type": frame_summary.get("frame_type"),
