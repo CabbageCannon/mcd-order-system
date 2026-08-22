@@ -52,6 +52,7 @@ KNOWN_YUAN_PRICE_FIELDS = {
     ("mtop.idle.trade.pc.message.headinfo", "price"),
     ("ws_goofish", "payamount"),
 }
+SKU_FLAG_KEYS = {"issku", "is_sku"}
 
 
 class BrowserEventError(ValueError):
@@ -438,12 +439,16 @@ def extract_business_fields(value: Any) -> dict[str, list[Any]]:
                     add("message_id", item)
                 elif key_text in {"buyerId", "buyerUserId", "peerUserId"}:
                     add("buyer_id", item)
-                elif key_text in {"sku", "skuId", "skuText"}:
+                elif key_text.lower() in SKU_FLAG_KEYS:
+                    add("isSKU", item)
+                elif key_text in {"sku", "skuText", "skuName", "skuInfo"}:
                     add("sku", item)
+                elif key_text in {"skuId", "sku_id", "selectedSku", "selectedSkuId"}:
+                    add("skuId", item)
                 elif key_text in {"contentType"}:
                     add("content_type", item)
                     add("message_type", item)
-                elif key_text in {"selectedProperties", "properties", "propertyValues"} or SPEC_KEY_RE.search(key_text):
+                elif is_selected_spec_key(key_text):
                     add("selected_properties", item)
                 elif key_text in {"amount", "price", "payAmount"} or PRICE_KEY_RE.search(key_text):
                     add("amount", item)
@@ -465,6 +470,15 @@ def extract_business_fields(value: Any) -> dict[str, list[Any]]:
 
     walk(value)
     return found
+
+
+def is_selected_spec_key(key_text: str) -> bool:
+    lower = key_text.lower()
+    if lower in SKU_FLAG_KEYS:
+        return False
+    if lower in {"skuid", "sku_id", "selectedskuid"}:
+        return False
+    return key_text in {"selectedProperties", "properties", "propertyValues"} or bool(SPEC_KEY_RE.search(key_text))
 
 
 def first_value(fields: dict[str, list[Any]], key: str) -> Any | None:
@@ -640,10 +654,10 @@ def normalize_selected_specs(values: list[Any]) -> list[dict[str, Any]]:
         if isinstance(node, dict):
             name = node.get("name") or node.get("propName") or node.get("propertyName") or node.get("title") or node.get("key")
             value = node.get("value") or node.get("propValue") or node.get("propertyValue") or node.get("text")
-            if name or value:
-                add(name or source_key, value if value is not None else node, source_key=source_key)
+            if value is not None and (name or source_key):
+                add(name or source_key, value, source_key=source_key)
             for key, item in node.items():
-                if SPEC_KEY_RE.search(str(key)):
+                if is_selected_spec_key(str(key)):
                     walk(item, str(key))
         elif isinstance(node, list):
             for item in node:

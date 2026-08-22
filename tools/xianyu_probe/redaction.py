@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
@@ -22,6 +23,7 @@ GOOFISH_ID_RE = re.compile(r"^\d+@goofish$")
 LONG_NUMERIC_ID_RE = re.compile(r"^\d{12,}$")
 ADDRESS_KEY_RE = re.compile(r"(address|receiverAddress|shipping|shipTo|addr)", re.IGNORECASE)
 URL_KEY_RE = re.compile(r"(url|uri|link|href|target)", re.IGNORECASE)
+EMBEDDED_JSON_KEY_RE = re.compile(r"(extjson|extra|extension|biztag|args|params|payload|content)", re.IGNORECASE)
 
 
 def stable_hash(value: Any, *, prefix: str = "hash") -> str:
@@ -60,6 +62,15 @@ def redact_scalar(value: Any, *, key: str | None = None) -> Any:
         return "[REDACTED]"
     if key and re.search(r"(sha256|sha_256|hash)$", key, re.IGNORECASE):
         return text
+    if key and EMBEDDED_JSON_KEY_RE.search(key):
+        stripped = text.strip()
+        if stripped.startswith(("{", "[")):
+            try:
+                parsed = json.loads(stripped)
+            except ValueError:
+                pass
+            else:
+                return json.dumps(redact(parsed), ensure_ascii=False, sort_keys=True, default=str)
     if GOOFISH_ID_RE.match(text) or LONG_NUMERIC_ID_RE.match(text):
         return stable_hash(text)
     if (key and URL_KEY_RE.search(key)) or text.startswith(("ws://", "wss://", "http://", "https://")):

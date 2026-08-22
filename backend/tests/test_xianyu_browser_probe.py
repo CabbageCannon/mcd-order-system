@@ -448,6 +448,43 @@ def test_boolean_id_presence_flags_are_not_hashed():
     assert safe["request_contains"] == {"orderId": False, "itemId": True, "skuId": False}
 
 
+def test_embedded_json_string_ids_are_redacted():
+    safe = redact({
+        "extJson": json.dumps({
+            "updateKey": "buyer:5127693913471003929:1_not_pay_seller",
+            "messageId": "raw-message-id",
+            "msgArgs": {"msg_id": "raw-msg-id"},
+        })
+    })
+    rendered = json.dumps(safe, ensure_ascii=False)
+    assert "5127693913471003929" not in rendered
+    assert "raw-message-id" not in rendered
+    assert "raw-msg-id" not in rendered
+    assert "hash_" in rendered
+
+
+def test_is_sku_flag_is_not_selected_spec():
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "HTTP_RESPONSE",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "endpoint": "https://h5api.m.goofish.com/h5/mtop.idle.trade.pc.message.headinfo/1.0/",
+        "api_name": "mtop.idle.trade.pc.message.headinfo",
+        "resource_type": "XHR",
+        "response_text": json.dumps({
+            "data": {
+                "orderId": "order-1",
+                "itemId": "item-1",
+                "itemPreInfo": {"isSKU": 1},
+                "orderStatusName": "买家拍下了宝贝，还没付款哦",
+            }
+        }, ensure_ascii=False),
+    }
+    observed = normalize_browser_event(event)["summary"]["observed_events"][0]
+    assert "selected_specs" not in observed
+    assert observed["item_id"].startswith("hash_")
+
+
 def test_extension_does_not_send_xianyu_messages_or_mutate_orders():
     source = "\n".join(path.read_text(encoding="utf-8") for path in EXT_DIR.glob("*.js"))
     assert ".send(" not in source.replace("XMLHttpRequest.prototype.send", "")

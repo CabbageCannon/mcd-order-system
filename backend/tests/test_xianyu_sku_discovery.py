@@ -91,3 +91,41 @@ def test_sku_discovery_timeline_is_redacted_and_reports_specs(tmp_path):
     assert result["timeline"][0]["selected_sku_id"].startswith("hash_")
     assert "order-secret" not in rendered
     assert "sku-secret" not in rendered
+
+
+def test_sku_discovery_does_not_treat_is_sku_as_selected_spec(tmp_path):
+    raw = tmp_path / "raw-local.jsonl"
+    response = {
+        "data": {
+            "orderId": "order-secret",
+            "itemId": "item-secret",
+            "itemPreInfo": {"isSKU": 1},
+            "soldPrice": 6,
+        }
+    }
+    raw.write_text(
+        json.dumps({
+            "type": "BROWSER_EVENT_RAW",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "frame_index": 1,
+            "event": {
+                "event_type": "HTTP_RESPONSE",
+                "endpoint": "https://h5api.m.goofish.com/h5/mtop.idle.trade.pc.message.headinfo/1.0/",
+                "api_name": "mtop.idle.trade.pc.message.headinfo",
+                "method": "POST",
+                "resource_type": "XHR",
+                "status": 200,
+            },
+            "local_raw": {
+                "request_post_data": json.dumps({"orderId": "order-secret"}),
+                "response_text": json.dumps(response, ensure_ascii=False),
+            },
+        }, ensure_ascii=False)
+        + "\n",
+        encoding="utf-8",
+    )
+    result = analyze_raw(raw)
+    assert result["selected_sku_id"] is False
+    assert result["selected_specification_names"] is False
+    assert result["selected_specification_values"] is False
+    assert result["timeline"][0]["selected_specs"] == []

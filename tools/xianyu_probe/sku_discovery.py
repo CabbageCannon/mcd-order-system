@@ -26,7 +26,7 @@ ITEM_ID_RE = re.compile(r"(itemId|item_id|auctionId|goodsId|productId|商品|宝
 SKU_ID_RE = re.compile(r"(^sku$|skuId|sku_id|selectedSku|selectedSkuId)", re.IGNORECASE)
 ORDER_FIELD_RE = re.compile(r"(order|trade|bizOrder|orderNo|orderId|tradeId|订单)", re.IGNORECASE)
 ITEM_FIELD_RE = re.compile(r"(item|auction|goods|product|宝贝|商品)", re.IGNORECASE)
-SKU_FIELD_RE = re.compile(r"(sku|skuId|skuInfo|skuText|skuName)", re.IGNORECASE)
+SKU_FIELD_RE = re.compile(r"(^sku$|skuId|sku_id|skuInfo|skuText|skuName|selectedSku|selectedSkuId)", re.IGNORECASE)
 PROPERTY_FIELD_RE = re.compile(
     r"(spec|specification|property|properties|prop|propId|propValue|propertyName|propertyValue|selected|attr|attrs|attribute|attributes|variation|variant|model|规格|款式|型号)",
     re.IGNORECASE,
@@ -35,6 +35,7 @@ TEXT_JSON_RE = re.compile(r"^\s*[\[{]")
 BASE64ISH_RE = re.compile(r"^[A-Za-z0-9+/=_-]{32,}$")
 MAX_DEPTH = 7
 MAX_TEXT_DECODE = 300_000
+SKU_FLAG_KEYS = {"issku", "is_sku"}
 
 
 def load_jsonl(path: Path) -> list[dict[str, Any]]:
@@ -117,7 +118,7 @@ def collect_paths(value: Any, pattern: re.Pattern[str]) -> list[str]:
         if isinstance(node, dict):
             for key, item in node.items():
                 child = f"{path}.{key}" if path else str(key)
-                if pattern.search(str(key)):
+                if pattern.search(str(key)) and not is_sku_flag_key(str(key)):
                     paths.append(child)
                 walk(item, child)
         elif isinstance(node, list):
@@ -141,7 +142,7 @@ def find_values(value: Any, pattern: re.Pattern[str]) -> list[Any]:
     def walk(node: Any) -> None:
         if isinstance(node, dict):
             for key, item in node.items():
-                if pattern.search(str(key)):
+                if pattern.search(str(key)) and not is_sku_flag_key(str(key)):
                     add(item)
                 walk(item)
         elif isinstance(node, list):
@@ -184,12 +185,14 @@ def extract_named_specs(value: Any) -> list[dict[str, Any]]:
                 or node.get("attributeValue")
                 or node.get("text")
             )
-            if name or spec_value:
-                add(name, spec_value if spec_value is not None else node, source)
+            if spec_value is not None and (name or source):
+                add(name, spec_value, source)
             for key, item in node.items():
                 key_text = str(key)
+                if is_sku_flag_key(key_text):
+                    continue
                 if PROPERTY_FIELD_RE.search(key_text) or SKU_FIELD_RE.search(key_text):
-                    if isinstance(item, str) and key_text.lower() not in {"skuid", "sku_id"}:
+                    if isinstance(item, str) and key_text.lower() not in {"skuid", "sku_id", "selectedskuid"}:
                         add(key_text, item, key_text)
                     walk(item, key_text)
                 else:
@@ -204,6 +207,10 @@ def extract_named_specs(value: Any) -> list[dict[str, Any]]:
 
     walk(value)
     return specs[:40]
+
+
+def is_sku_flag_key(key_text: str) -> bool:
+    return key_text.lower() in SKU_FLAG_KEYS
 
 
 def find_dicts_containing_value(value: Any, expected: Any) -> list[dict[str, Any]]:
@@ -264,7 +271,7 @@ def response_data_from_record(record: dict[str, Any]) -> Any:
     fields = parsed.get("business_fields") if isinstance(parsed.get("business_fields"), dict) else {}
     if fields:
         return fields
-    return parsed
+    return {}
 
 
 def request_data_from_record(record: dict[str, Any]) -> Any:

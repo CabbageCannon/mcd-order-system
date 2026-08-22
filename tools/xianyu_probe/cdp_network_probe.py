@@ -383,34 +383,50 @@ class CdpTargetProbe:
 
 
 async def run_probe(args: argparse.Namespace) -> None:
-    targets = discover_targets(args.host, args.port, args.target_filter)
-    if not targets:
-        print("No matching Chrome DevTools targets found.")
-        print("请先用 tools\\xianyu_probe\\start_cdp_chrome.ps1 启动调试 Chrome，并打开闲鱼消息页。")
-        return
     output_dir = Path(args.output_dir)
     recorder = EventRecorder(output_dir, print_events=not args.quiet)
     print("XianYu CDP network probe READ ONLY")
-    print("Targets:")
-    for target in targets:
-        print(f"- {target.type}: {target.title or target.url}")
+    print(f"Target filter: {args.target_filter}")
     print("Logs:", output_dir.resolve())
     print("Do not paste Cookie, ACCS Token, or payment links into chat.")
     recorder.record_marker("CDP_SESSION_STARTED")
-    for target in targets:
-        recorder.record_browser_event({
-            "schema": SCHEMA,
-            "event_type": "CDP_TARGET_ATTACHED",
-            "timestamp": utc_timestamp(),
-            "source": f"CDP_NETWORK:{target.type}",
-            "page_url": target.url,
-            "endpoint": sanitize_url(target.url),
-        })
-    tasks = [asyncio.create_task(CdpTargetProbe(target, recorder, print_events=not args.quiet).run(args.duration)) for target in targets]
+    tasks: dict[str, asyncio.Task[Any]] = {}
+    start = time.monotonic()
+
+    async def attach_new_targets() -> None:
+        targets = discover_targets(args.host, args.port, args.target_filter)
+        for target in targets:
+            if target.id in tasks:
+                continue
+            if not args.quiet:
+                print(f"[CDP] attaching {target.type}: {target.title or sanitize_url(target.url)}")
+            recorder.record_browser_event({
+                "schema": SCHEMA,
+                "event_type": "CDP_TARGET_ATTACHED",
+                "timestamp": utc_timestamp(),
+                "source": f"CDP_NETWORK:{target.type}",
+                "page_url": target.url,
+                "endpoint": sanitize_url(target.url),
+            })
+            tasks[target.id] = asyncio.create_task(CdpTargetProbe(target, recorder, print_events=not args.quiet).run(0))
+
+    await attach_new_targets()
+    if not tasks:
+        print("No matching Chrome DevTools targets found.")
+        print("请先用 tools\\xianyu_probe\\start_cdp_chrome.ps1 启动调试 Chrome，并打开闲鱼消息页或订单详情页。")
+        return
     try:
-        await asyncio.gather(*tasks)
+        while args.duration <= 0 or time.monotonic() - start < args.duration:
+            await asyncio.sleep(2)
+            await attach_new_targets()
+            for target_id, task in list(tasks.items()):
+                if task.done():
+                    tasks.pop(target_id, None)
     except KeyboardInterrupt:
-        for task in tasks:
+        for task in tasks.values():
+            task.cancel()
+    finally:
+        for task in tasks.values():
             task.cancel()
 
 
@@ -418,7 +434,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Passively observe XianYu page Network events through Chrome DevTools Protocol.")
     parser.add_argument("--host", default=DEFAULT_CDP_HOST)
     parser.add_argument("--port", type=int, default=DEFAULT_CDP_PORT)
-    parser.add_argument("--target-filter", default="goofish.com/im")
+    parser.add_argument("--target-filter", default="goofish.com")
     parser.add_argument("--output-dir", default=".runtime/xianyu-probe-cdp")
     parser.add_argument("--duration", type=int, default=0, help="Seconds to run. 0 means until Ctrl+C.")
     parser.add_argument("--quiet", action="store_true")
