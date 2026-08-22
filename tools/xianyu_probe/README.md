@@ -26,6 +26,8 @@ notepad .env.xianyu.local
 ```text
 XIANYU_COOKIE=从浏览器复制的完整 Cookie
 XIANYU_DECRYPT_JS=.runtime/XianYuApis/static/goofish_js_version_2.js
+# 可选：从浏览器 Network 里复制真实 ACCS WebSocket 请求 URL
+XIANYU_ACCS_WS_URL=wss://msgacs.m.taobao.com/accs/auth?token=...
 ```
 
 `.env.xianyu.local` 已被 `.gitignore` 忽略，禁止提交。
@@ -69,6 +71,29 @@ compatibility self-test: PASS / FAIL
 ```powershell
 .\backend\.venv\Scripts\python.exe tools\xianyu_probe\main.py --output-dir .runtime\xianyu-probe
 ```
+
+### 浏览器 ACCS 消息通道
+
+闲鱼网页版消息页可能使用浏览器 ACCS 通道，而不是旧的 `wss-goofish.dingtalk.com` 通道。表现是 Network 里出现：
+
+```text
+wss://msgacs.m.taobao.com/accs/auth?token=...
+```
+
+这种情况下使用 ACCS probe：
+
+```powershell
+.\backend\.venv\Scripts\python.exe tools\xianyu_probe\accs_probe.py `
+  --output-dir .runtime\xianyu-probe-accs
+```
+
+如果本机自动调用 `mtop.taobao.idlemessage.pc.accs.token` 返回“令牌过期”，可以把浏览器里已成功 `101 Switching Protocols` 的完整 WebSocket URL 写入 `.env.xianyu.local`：
+
+```text
+XIANYU_ACCS_WS_URL=wss://msgacs.m.taobao.com/accs/auth?token=...
+```
+
+注意：这个 URL 里的 `token` 也是登录凭证，不要发给别人，不要提交 GitHub。probe 只打印 `ACCS token: OBTAINED`，不会打印 token 本体。
 
 ## 测试 marker
 
