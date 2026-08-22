@@ -23,6 +23,7 @@ ALLOWED_EVENT_TYPES = {
     "WS_MESSAGE",
     "HTTP_RESPONSE",
     "ANALYTICS_BEACON",
+    "CDP_TARGET_ATTACHED",
 }
 TARGET_HTTP_HOSTS = {
     "www.goofish.com",

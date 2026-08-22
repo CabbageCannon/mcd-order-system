@@ -19,6 +19,7 @@ from cdp_network_probe import (
     payload_from_cdp_frame,
     should_fetch_body,
 )
+from browser_event_parser import normalize_browser_event
 from redaction import sanitize_url
 
 
@@ -76,3 +77,17 @@ def test_cdp_script_is_read_only_and_has_no_order_or_payment_paths():
 def test_cdp_refuses_non_local_devtools_host():
     source = (PROBE_DIR / "cdp_network_probe.py").read_text(encoding="utf-8")
     assert "Refusing to connect to a non-local Chrome DevTools host" in source
+
+
+def test_cdp_target_attached_event_is_sanitized():
+    normalized = normalize_browser_event({
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "CDP_TARGET_ATTACHED",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "source": "CDP_NETWORK:page",
+        "page_url": "https://www.goofish.com/im?token=unit-test",
+        "endpoint": "https://www.goofish.com/im?token=unit-test",
+    })
+    rendered = str(normalized)
+    assert "token=unit-test" not in rendered
+    assert normalized["summary"]["event_type"] == "CDP_TARGET_ATTACHED"

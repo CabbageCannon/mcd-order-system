@@ -365,6 +365,16 @@ async def run_probe(args: argparse.Namespace) -> None:
         print(f"- {target.type}: {target.title or target.url}")
     print("Logs:", output_dir.resolve())
     print("Do not paste Cookie, ACCS Token, or payment links into chat.")
+    recorder.record_marker("CDP_SESSION_STARTED")
+    for target in targets:
+        recorder.record_browser_event({
+            "schema": SCHEMA,
+            "event_type": "CDP_TARGET_ATTACHED",
+            "timestamp": utc_timestamp(),
+            "source": f"CDP_NETWORK:{target.type}",
+            "page_url": target.url,
+            "endpoint": sanitize_url(target.url),
+        })
     tasks = [asyncio.create_task(CdpTargetProbe(target, recorder, print_events=not args.quiet).run(args.duration)) for target in targets]
     try:
         await asyncio.gather(*tasks)
