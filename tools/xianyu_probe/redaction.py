@@ -7,19 +7,21 @@ from urllib.parse import urlsplit, urlunsplit
 
 
 SENSITIVE_KEY_RE = re.compile(
-    r"(cookie|token|authorization|passwd|password|secret|session|credential|payh5url|payurl|payment|paylink|access[_-]?token)",
+    r"(cookie|token|authorization|passwd|password|secret|session|credential|payh5url|payurl|payment|paylink|access[_-]?token|umid|utdid)",
     re.IGNORECASE,
 )
 HASH_KEY_RE = re.compile(
-    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid)",
+    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid|client[_-]?ip|ip$)",
     re.IGNORECASE,
 )
 TEXT_SECRET_RE = re.compile(r"(?i)(cookie|token|authorization|session|credential)=([^;&\s]+)")
 PAYMENT_LINK_RE = re.compile(r"https?://[^\s\"']*(?:pay|cashier|alipay|tradepay)[^\s\"']*", re.IGNORECASE)
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+IPV4_RE = re.compile(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)")
 GOOFISH_ID_RE = re.compile(r"^\d+@goofish$")
 LONG_NUMERIC_ID_RE = re.compile(r"^\d{12,}$")
 ADDRESS_KEY_RE = re.compile(r"(address|receiverAddress|shipping|shipTo|addr)", re.IGNORECASE)
+URL_KEY_RE = re.compile(r"(url|uri|link|href|target)", re.IGNORECASE)
 
 
 def stable_hash(value: Any, *, prefix: str = "hash") -> str:
@@ -56,11 +58,12 @@ def redact_scalar(value: Any, *, key: str | None = None) -> Any:
         return "[REDACTED]"
     if GOOFISH_ID_RE.match(text) or LONG_NUMERIC_ID_RE.match(text):
         return stable_hash(text)
-    if text.startswith(("ws://", "wss://", "http://", "https://")):
+    if (key and URL_KEY_RE.search(key)) or text.startswith(("ws://", "wss://", "http://", "https://")):
         text = sanitize_url(text)
     text = PAYMENT_LINK_RE.sub("[REDACTED_PAYMENT_LINK]", text)
     text = TEXT_SECRET_RE.sub(lambda match: f"{match.group(1)}=[REDACTED]", text)
     text = PHONE_RE.sub("[REDACTED_PHONE]", text)
+    text = IPV4_RE.sub("[REDACTED_IP]", text)
     if key and re.search(r"(nick|nickname|buyerName|sellerName|receiverName|receiverAddress|address)", key, re.IGNORECASE):
         return stable_hash(text) if text else text
     return text

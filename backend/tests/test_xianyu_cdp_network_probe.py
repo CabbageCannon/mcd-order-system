@@ -20,6 +20,7 @@ from cdp_network_probe import (
     should_fetch_body,
 )
 from browser_event_parser import normalize_browser_event
+from analyze_events import analyze
 from redaction import sanitize_url
 
 
@@ -91,3 +92,15 @@ def test_cdp_target_attached_event_is_sanitized():
     rendered = str(normalized)
     assert "token=unit-test" not in rendered
     assert normalized["summary"]["event_type"] == "CDP_TARGET_ATTACHED"
+
+
+def test_analysis_matches_nested_xianyu_test_message():
+    result = analyze([
+        {
+            "type": "BROWSER_EVENT",
+            "event_type": "WS_MESSAGE",
+            "timestamp": "2026-01-01T00:00:00+00:00",
+            "business_fields": {"reminderContent": ["XIANYU_TEST_007"]},
+        }
+    ])
+    assert result["xianyu_test_007_matched"] is True

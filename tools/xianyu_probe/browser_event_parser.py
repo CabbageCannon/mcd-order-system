@@ -30,7 +30,7 @@ TARGET_HTTP_HOSTS = {
     "mtop.taobao.com",
 }
 TARGET_HTTP_KEY_RE = re.compile(r"(idlemessage|message|order|item)", re.IGNORECASE)
-MESSAGE_TEXT_KEY_RE = re.compile(r"(text|messageText|reminderContent|contentText)", re.IGNORECASE)
+MESSAGE_TEXT_KEY_RE = re.compile(r"(text|messageText|reminderContent|detailNotice|summary|contentText)", re.IGNORECASE)
 CID_KEY_RE = re.compile(r"^(cid|conversationId|conversation|sessionId)$", re.IGNORECASE)
 SENDER_KEY_RE = re.compile(r"(senderUserId|senderId|buyerId|buyerUserId|peerUserId)", re.IGNORECASE)
 
@@ -286,15 +286,13 @@ def summarize_accs_frame(frame: Any) -> dict[str, Any]:
         "itemId": first_value(extracted, "itemId"),
         "orderNo": first_value(extracted, "orderNo"),
         "tradeId": first_value(extracted, "tradeId"),
-        "message_text": first_value(extracted, "message_text"),
+        "message_text": first_value(extracted, "message_text") or first_value(extracted, "reminderContent"),
         "likely_message": bool(
-            service_id == ACCS_SERVICE_ID
-            and (
-                first_value(extracted, "message_text")
-                or "reminderContent" in interesting
-                or "contentType" in interesting
-                or "messageType" in interesting
-            )
+            first_value(extracted, "message_text")
+            or first_value(extracted, "reminderContent")
+            or "reminderContent" in interesting
+            or "contentType" in interesting
+            or "messageType" in interesting
         ),
         "likely_trade_event": any(key.lower() in {"orderno", "orderid", "bizorderid", "tradeid", "status", "orderstatus", "tradestatus"} for key in interesting),
         "interesting_fields": redact(interesting),

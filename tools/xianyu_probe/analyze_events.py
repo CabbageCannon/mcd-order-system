@@ -72,9 +72,9 @@ def analyze(rows: list[dict[str, Any]], *, window_seconds: int = 10) -> dict[str
             if key in fields:
                 relationships[key].add(json.dumps(fields[key], ensure_ascii=False, sort_keys=True, default=str))
     message_texts = [
-        str(event.get("message_text"))
+        json.dumps(event, ensure_ascii=False, sort_keys=True, default=str)
         for event in browser_events
-        if event.get("event_type") == "WS_MESSAGE" and event.get("message_text")
+        if event.get("event_type") in {"WS_MESSAGE", "HTTP_RESPONSE"}
     ]
 
     return {

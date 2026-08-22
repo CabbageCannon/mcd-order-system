@@ -65,6 +65,22 @@ def test_phone_and_address_are_removed():
     assert "[REDACTED_ADDRESS]" in rendered
 
 
+def test_url_query_ip_and_device_ids_are_removed():
+    safe = redact({
+        "reminderUrl": "fleamarket://message_chat?itemId=123&peerUserId=456&sid=789",
+        "clientIp": "119.2.221.135",
+        "umid": "device-secret",
+        "utdid": "device-secret-2",
+    })
+    rendered = json.dumps(safe, ensure_ascii=False)
+    assert "itemId=123" not in rendered
+    assert "119.2.221.135" not in rendered
+    assert "device-secret" not in rendered
+    assert safe["reminderUrl"] == "fleamarket://message_chat"
+    assert safe["clientIp"].startswith("hash_")
+    assert safe["umid"] == "[REDACTED]"
+
+
 def test_arraybuffer_can_convert_to_base64_for_parser():
     node = shutil.which("node")
     if not node:
