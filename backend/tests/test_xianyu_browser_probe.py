@@ -408,6 +408,29 @@ def test_order_created_card_prefers_trade_text_and_real_item_title():
     assert observed["content_type"] == 26
 
 
+def test_small_integer_trade_price_is_treated_as_yuan():
+    frame = {
+        "singleChatConversation": {
+            "extension": {
+                "itemId": "item-4",
+                "itemTitle": "测试商品",
+                "orderId": "order-4",
+                "soldPrice": 2,
+            },
+        },
+        "reminderTitle": "买家已拍下，待付款",
+    }
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "WS_MESSAGE",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "ws_url": "wss://wss-goofish.dingtalk.com/",
+        "payload": {"kind": "text", "text": json.dumps(frame, ensure_ascii=False), "byte_length": 1},
+    }
+    observed = normalize_browser_event(event)["summary"]["observed_events"][0]
+    assert observed["sale_price_cents"] == 200
+
+
 def test_extension_does_not_send_xianyu_messages_or_mutate_orders():
     source = "\n".join(path.read_text(encoding="utf-8") for path in EXT_DIR.glob("*.js"))
     assert ".send(" not in source.replace("XMLHttpRequest.prototype.send", "")

@@ -597,7 +597,9 @@ def parse_price_cents(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
     if isinstance(value, int):
-        return value if 0 < value < 10_000_000 else None
+        if not 0 < value < 10_000_000:
+            return None
+        return value * 100 if value < 1_000 else value
     if isinstance(value, float):
         return int(round(value * 100)) if 0 < value < 100_000 else None
     if isinstance(value, dict):
