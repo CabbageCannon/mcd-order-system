@@ -40,3 +40,48 @@
 - `.runtime\xianyu-probe\analysis.md`
 
 扩展和 receiver 不记录 Cookie、Authorization、ACCS URL query token、localStorage/sessionStorage 登录凭据、支付链接或支付秘密。
+
+## 如果扩展只看到 ACCS 连接但没有收到消息帧
+
+可以用 CDP 网络观察脚本做一次旁路抓包。它只读取 Chrome DevTools Protocol 的 Network 事件，不点击网页、不发送消息、不修改订单。
+
+1. 关闭所有 Chrome 窗口。
+2. 用 PowerShell 启动带本机调试端口的 Chrome：
+
+   ```powershell
+   & "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --remote-allow-origins=http://127.0.0.1:9222
+   ```
+
+   如果 Chrome 装在用户目录，改用：
+
+   ```powershell
+   & "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe" --remote-debugging-port=9222 --remote-allow-origins=http://127.0.0.1:9222
+   ```
+
+3. 在这个 Chrome 里打开 `https://www.goofish.com/` 并进入消息页面。
+4. 启动 CDP 网络观察：
+
+   ```powershell
+   cd D:\麦当劳代下单项目
+   python tools\xianyu_probe\cdp_network_probe.py
+   ```
+
+5. 让买家账号手动发送 `XIANYU_TEST_007`。
+6. 等 5-10 秒后按 `Ctrl+C` 停止脚本。
+7. 查看日志：
+
+   - `.runtime\xianyu-probe-cdp\raw-local.jsonl`
+   - `.runtime\xianyu-probe-cdp\sanitized.jsonl`
+
+8. 生成分析：
+
+   ```powershell
+   python tools\xianyu_probe\analyze_events.py --input .runtime\xianyu-probe-cdp\sanitized.jsonl --output-dir .runtime\xianyu-probe-cdp
+   ```
+
+这个脚本会帮助判断新消息来自：
+
+- `wss://msgacs.m.taobao.com/accs/auth`
+- `wss://wss-goofish.dingtalk.com/`
+- 闲鱼 / 淘宝 MTop 的 message/order/item 相关接口
+- 或仅仅是 `gm.mmstat.com/xianyu.pc_im.chat_msgcard_exp` 曝光统计
