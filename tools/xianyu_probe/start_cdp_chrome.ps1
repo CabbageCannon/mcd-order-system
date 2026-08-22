@@ -15,7 +15,7 @@ function Find-Chrome {
     }
     $candidates = @(
         "$env:ProgramFiles\Google\Chrome\Application\chrome.exe",
-        "$env:ProgramFiles(x86)\Google\Chrome\Application\chrome.exe",
+        "${env:ProgramFiles(x86)}\Google\Chrome\Application\chrome.exe",
         "$env:LOCALAPPDATA\Google\Chrome\Application\chrome.exe"
     )
     foreach ($candidate in $candidates) {
@@ -23,13 +23,14 @@ function Find-Chrome {
             return (Resolve-Path -LiteralPath $candidate).Path
         }
     }
-    throw "找不到 chrome.exe。请用 -ChromePath 指定完整路径。"
+    throw "chrome.exe was not found. Use -ChromePath with the full path."
 }
 
 function Test-CdpPort {
     param([int]$Port)
     try {
-        $response = Invoke-RestMethod -Uri "http://127.0.0.1:$Port/json/version" -TimeoutSec 2
+        $versionUrl = 'http://127.0.0.1:' + $Port + '/json/version'
+        $response = Invoke-RestMethod -Uri $versionUrl -TimeoutSec 2
         return $null -ne $response.webSocketDebuggerUrl
     } catch {
         return $false
@@ -39,13 +40,13 @@ function Test-CdpPort {
 $chrome = Find-Chrome -RequestedPath $ChromePath
 
 if (Test-CdpPort -Port $Port) {
-    Write-Host "Chrome DevTools 已可用：http://127.0.0.1:$Port"
+    Write-Host ('Chrome DevTools is already available: http://127.0.0.1:' + $Port)
     exit 0
 }
 
 $argsList = @(
-    "--remote-debugging-port=$Port",
-    "--remote-allow-origins=http://127.0.0.1:$Port",
+    ('--remote-debugging-port=' + $Port),
+    ('--remote-allow-origins=http://127.0.0.1:' + $Port),
     "--no-first-run",
     "--no-default-browser-check"
 )
@@ -53,34 +54,34 @@ $argsList = @(
 if ($UseDefaultProfile) {
     $existing = Get-Process chrome -ErrorAction SilentlyContinue
     if ($existing) {
-        Write-Host "检测到已有 Chrome 正在运行。默认用户配置通常不会接受新的 remote-debugging-port。"
-        Write-Host "请先关闭所有 Chrome，或不要使用 -UseDefaultProfile，让脚本打开独立调试配置目录。"
+        Write-Host "Existing Chrome processes were detected. The default profile may ignore a new remote-debugging-port."
+        Write-Host "Close all Chrome windows first, or omit -UseDefaultProfile to open an isolated debug profile."
     }
 } else {
     $profilePath = Join-Path (Get-Location) $ProfileDir
     New-Item -ItemType Directory -Force -Path $profilePath | Out-Null
     $argsList += "--user-data-dir=$profilePath"
-    Write-Host "使用独立 Chrome 调试配置目录：$profilePath"
-    Write-Host "这个窗口可能需要重新登录闲鱼。"
+    Write-Host "Using isolated Chrome debug profile: $profilePath"
+    Write-Host "You may need to log in to XianYu again in this window."
 }
 
 if (-not $NoOpenGoofish) {
     $argsList += "https://www.goofish.com/"
 }
 
-Write-Host "启动 Chrome DevTools 端口：$Port"
+Write-Host "Starting Chrome DevTools port: $Port"
 Start-Process -FilePath $chrome -ArgumentList $argsList
 
 $deadline = (Get-Date).AddSeconds(20)
 while ((Get-Date) -lt $deadline) {
     Start-Sleep -Milliseconds 500
     if (Test-CdpPort -Port $Port) {
-        Write-Host "Chrome DevTools 已启动：http://127.0.0.1:$Port"
-        Write-Host "下一步运行：python tools\xianyu_probe\cdp_network_probe.py"
+        Write-Host ('Chrome DevTools started: http://127.0.0.1:' + $Port)
+        Write-Host "Next run: python tools\xianyu_probe\cdp_network_probe.py"
         exit 0
     }
 }
 
-Write-Host "没有检测到 9222 调试端口。"
-Write-Host "如果你选择了 -UseDefaultProfile，请关闭所有 Chrome 后重试。"
+Write-Host "Chrome DevTools port was not detected."
+Write-Host "If you used -UseDefaultProfile, close all Chrome windows and retry."
 exit 2
