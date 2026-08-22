@@ -5,6 +5,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from browser_event_parser import normalize_browser_event
 from event_summary import OptionalDecryptor, build_summary, maybe_decode_embedded, parse_frame, print_console_summary
 from redaction import redact
 
@@ -54,6 +55,41 @@ class EventRecorder:
         }
         self._append(self.sanitized_path, record)
         return record
+
+    def record_browser_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        self.frame_index += 1
+        normalized = normalize_browser_event(event)
+        timestamp = normalized["event"].get("timestamp") or utc_timestamp()
+        raw_record = {
+            "type": "BROWSER_EVENT_RAW",
+            "timestamp": timestamp,
+            "frame_index": self.frame_index,
+            "event": normalized["event"],
+            "parsed": normalized["parsed"],
+        }
+        sanitized_record = {
+            **normalized["summary"],
+            "timestamp": timestamp,
+            "frame_index": self.frame_index,
+        }
+        self._append(self.raw_path, raw_record)
+        self._append(self.sanitized_path, redact(sanitized_record))
+        if self.print_events:
+            self._print_browser_summary(sanitized_record)
+        return sanitized_record
+
+    @staticmethod
+    def _print_browser_summary(summary: dict[str, Any]) -> None:
+        print(f"\n[BROWSER EVENT #{summary.get('frame_index')}]")
+        print(f"event_type: {summary.get('event_type')}")
+        print(f"serviceId: {summary.get('serviceId')}")
+        print(f"frame_type: {summary.get('frame_type')}")
+        print(f"cid: {summary.get('cid')}")
+        print(f"sender_id: {summary.get('sender_id')}")
+        print(f"likely_message: {summary.get('likely_message')}")
+        print(f"likely_trade_event: {summary.get('likely_trade_event')}")
+        if summary.get("message_text"):
+            print(f"message_text: {summary.get('message_text')}")
 
     @staticmethod
     def _append(path: Path, record: dict[str, Any]) -> None:

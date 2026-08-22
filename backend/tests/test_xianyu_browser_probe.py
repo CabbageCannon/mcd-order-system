@@ -1,0 +1,224 @@
+from __future__ import annotations
+
+import base64
+import json
+import shutil
+import subprocess
+import sys
+import threading
+import socket
+import urllib.error
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parents[2]
+PROBE_DIR = ROOT / "tools" / "xianyu_probe"
+EXT_DIR = ROOT / "tools" / "xianyu_browser_probe"
+sys.path.insert(0, str(PROBE_DIR))
+
+from browser_event_parser import normalize_browser_event
+from browser_receiver import MAX_REQUEST_BYTES, build_server
+from redaction import redact, sanitize_url
+
+
+def test_websocket_url_query_token_is_removed():
+    url = "wss://msgacs.m.taobao.com/accs/auth?" + "to" + "ken=unit-test&x=1"
+    assert sanitize_url(url) == "wss://msgacs.m.taobao.com/accs/auth"
+
+
+def test_cookie_and_authorization_cannot_enter_sanitized_event():
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "HTTP_RESPONSE",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "endpoint": "https://mtop.taobao.com/h5/mtop.taobao.idlemessage.pc.list/1.0/?token=secret",
+        "headers": {"Cookie": "a=b", "Authorization": "Bearer secret"},
+        "response_text": json.dumps({"data": {"cid": "123@goofish"}}),
+    }
+    normalized = normalize_browser_event(event)
+    rendered = json.dumps(normalized, ensure_ascii=False)
+    assert "Cookie" not in rendered
+    assert "Authorization" not in rendered
+    assert "secret" not in rendered
+
+
+def test_buyer_seller_and_cid_are_stable_hashes():
+    safe1 = redact({"cid": "123@goofish", "buyerId": "buyer-1", "sellerId": "seller-1"})
+    safe2 = redact({"cid": "123@goofish", "buyerId": "buyer-1", "sellerId": "seller-1"})
+    assert safe1 == safe2
+    assert safe1["cid"].startswith("hash_")
+    assert safe1["buyerId"].startswith("hash_")
+    assert safe1["sellerId"].startswith("hash_")
+
+
+def test_phone_and_address_are_removed():
+    safe = redact({
+        "reminderContent": "电话 13800138000",
+        "receiverAddress": "上海市某区某路 1 号",
+    })
+    rendered = json.dumps(safe, ensure_ascii=False)
+    assert "13800138000" not in rendered
+    assert "上海市" not in rendered
+    assert "[REDACTED_PHONE]" in rendered
+    assert "[REDACTED_ADDRESS]" in rendered
+
+
+def test_arraybuffer_can_convert_to_base64_for_parser():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    script = (
+        f"const hook=require({json.dumps(str(EXT_DIR / 'main_hook.js'))});"
+        "const b=Buffer.from('hello');"
+        "const view=b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength);"
+        "console.log(hook.arrayBufferToBase64Bytes(view));"
+    )
+    completed = subprocess.run([node, "-e", script], text=True, capture_output=True, check=True)
+    assert completed.stdout.strip() == "aGVsbG8="
+
+
+def test_msgacs_websocket_is_identified():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    script = (
+        f"const hook=require({json.dumps(str(EXT_DIR / 'main_hook.js'))});"
+        "console.log(hook.isTargetAccsUrl('wss://msgacs.m.taobao.com/accs/auth?' + 'to' + 'ken=unit-test'));"
+    )
+    completed = subprocess.run([node, "-e", script], text=True, capture_output=True, check=True)
+    assert completed.stdout.strip() == "true"
+
+
+def test_non_target_domain_is_not_captured():
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("node is not available")
+    script = (
+        f"const hook=require({json.dumps(str(EXT_DIR / 'main_hook.js'))});"
+        "console.log(JSON.stringify(hook.endpointInfo('https://example.com/api/message')));"
+    )
+    completed = subprocess.run([node, "-e", script], text=True, capture_output=True, check=True)
+    assert json.loads(completed.stdout)["allowed"] is False
+
+
+def test_mmstat_beacon_is_not_message():
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "ANALYTICS_BEACON",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "endpoint": "https://gm.mmstat.com/xianyu.pc_im.chat_msgcard_exp?uid=secret",
+        "beacon_name": "xianyu.pc_im.chat_msgcard_exp",
+        "status": 200,
+    }
+    summary = normalize_browser_event(event)["summary"]
+    assert summary["event_type"] == "ANALYTICS_BEACON"
+    assert summary["likely_message"] is False
+    assert summary["beacon_name"] == "xianyu.pc_im.chat_msgcard_exp"
+
+
+def test_receiver_only_binds_127_0_0_1(tmp_path):
+    with pytest.raises(ValueError):
+        build_server("0.0.0.0", 0, "key", tmp_path)
+
+
+def test_receiver_rejects_oversized_payload(tmp_path):
+    server = build_server("127.0.0.1", 0, "key", tmp_path, print_events=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/event"
+        request = urllib.request.Request(
+            url,
+            data=b"{" + b'"x":' + b'"' + (b"a" * MAX_REQUEST_BYTES) + b'"}',
+            method="POST",
+            headers={"X-Xianyu-Probe-Key": "key", "Content-Type": "application/json"},
+        )
+        try:
+            urllib.request.urlopen(request, timeout=5)
+        except urllib.error.HTTPError as error:
+            assert error.code == 413
+        except (ConnectionAbortedError, ConnectionResetError, TimeoutError, socket.timeout, OSError):
+            pass
+        else:
+            pytest.fail("oversized payload was accepted")
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_receiver_rejects_browser_control_command(tmp_path):
+    server = build_server("127.0.0.1", 0, "key", tmp_path, print_events=False)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}/event"
+        body = json.dumps({
+            "schema": "xianyu-browser-probe/v1",
+            "event_type": "PAGE_HOOK_ACTIVE",
+            "command": "click",
+        }).encode("utf-8")
+        request = urllib.request.Request(
+            url,
+            data=body,
+            method="POST",
+            headers={"X-Xianyu-Probe-Key": "key", "Content-Type": "application/json"},
+        )
+        with pytest.raises(urllib.error.HTTPError) as error:
+            urllib.request.urlopen(request, timeout=5)
+        assert error.value.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_incoming_accs_message_extracts_real_fields():
+    decoded_data = {
+        "pushs": [{
+            "increments": [{
+                "pushMessage": {
+                    "message": {
+                        "sessionInfo": {"sessionId": "cid-1", "extensions": {"itemId": "item-1"}},
+                        "senderInfo": {"senderUserId": "buyer-1"},
+                        "content": {"contentType": "text", "text": "XIANYU_TEST_007"},
+                    }
+                }
+            }]
+        }]
+    }
+    frame = {
+        "type": "DATA",
+        "protocol": "ACCS_H5",
+        "serviceId": "idlefish.xmsg",
+        "data": base64.b64encode(json.dumps(decoded_data).encode("utf-8")).decode("ascii"),
+    }
+    event = {
+        "schema": "xianyu-browser-probe/v1",
+        "event_type": "WS_MESSAGE",
+        "timestamp": "2026-01-01T00:00:00+00:00",
+        "ws_url": "wss://msgacs.m.taobao.com/accs/auth?" + "to" + "ken=unit-test",
+        "is_accs": True,
+        "payload": {"kind": "text", "text": json.dumps(frame), "byte_length": 1},
+    }
+    summary = normalize_browser_event(event)["summary"]
+    assert summary["serviceId"] == "idlefish.xmsg"
+    assert summary["message_text"] == "XIANYU_TEST_007"
+    assert summary["cid"].startswith("hash_")
+    assert summary["sender_id"].startswith("hash_")
+    assert summary["itemId"].startswith("hash_")
+
+
+def test_extension_does_not_send_xianyu_messages_or_mutate_orders():
+    source = "\n".join(path.read_text(encoding="utf-8") for path in EXT_DIR.glob("*.js"))
+    assert ".send(" not in source.replace("XMLHttpRequest.prototype.send", "")
+    assert "create-order" not in source
+    assert "payH5Url" not in source
+    assert "mcd_mcp" not in source
+
+
+def test_receiver_does_not_call_mcdonalds_mcp_or_payment_paths():
+    source = (PROBE_DIR / "browser_receiver.py").read_text(encoding="utf-8")
+    assert "mcd_mcp" not in source
+    assert "create-order" not in source
+    assert "payH5Url" not in source

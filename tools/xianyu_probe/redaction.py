@@ -3,29 +3,48 @@ from __future__ import annotations
 import hashlib
 import re
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 
 SENSITIVE_KEY_RE = re.compile(
-    r"(cookie|token|authorization|passwd|password|secret|session|credential|payh5url|payurl|access[_-]?token)",
+    r"(cookie|token|authorization|passwd|password|secret|session|credential|payh5url|payurl|payment|paylink|access[_-]?token)",
     re.IGNORECASE,
 )
 HASH_KEY_RE = re.compile(
-    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid)",
+    r"(^id$|user[_-]?id|seller[_-]?id|buyer[_-]?id|sender[_-]?id|sender[_-]?user[_-]?id|receiver|cid|conversation|order[_-]?no|orderno|order[_-]?id|orderid|trade[_-]?id|tradeid|item[_-]?id|itemid|bizorderid)",
     re.IGNORECASE,
 )
 TEXT_SECRET_RE = re.compile(r"(?i)(cookie|token|authorization|session|credential)=([^;&\s]+)")
+PAYMENT_LINK_RE = re.compile(r"https?://[^\s\"']*(?:pay|cashier|alipay|tradepay)[^\s\"']*", re.IGNORECASE)
 PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
 GOOFISH_ID_RE = re.compile(r"^\d+@goofish$")
 LONG_NUMERIC_ID_RE = re.compile(r"^\d{12,}$")
+ADDRESS_KEY_RE = re.compile(r"(address|receiverAddress|shipping|shipTo|addr)", re.IGNORECASE)
 
 
 def stable_hash(value: Any, *, prefix: str = "hash") -> str:
-    text = "" if value is None else str(value)
-    digest = hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+    if isinstance(value, bytes):
+        payload = value
+    else:
+        text = "" if value is None else str(value)
+        payload = text.encode("utf-8")
+    digest = hashlib.sha256(payload).hexdigest()[:16]
     return f"{prefix}_{digest}"
 
 
+def sanitize_url(value: str) -> str:
+    try:
+        parts = urlsplit(value)
+    except ValueError:
+        return TEXT_SECRET_RE.sub(lambda match: f"{match.group(1)}=[REDACTED]", value)
+    if not parts.scheme or not parts.netloc:
+        return TEXT_SECRET_RE.sub(lambda match: f"{match.group(1)}=[REDACTED]", value)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+
+
 def redact_scalar(value: Any, *, key: str | None = None) -> Any:
+    if key and ADDRESS_KEY_RE.search(key) and value not in (None, ""):
+        return "[REDACTED_ADDRESS]"
     if key and HASH_KEY_RE.search(key) and value not in (None, ""):
         return stable_hash(value)
     if isinstance(value, int) and value >= 10**11:
@@ -37,9 +56,12 @@ def redact_scalar(value: Any, *, key: str | None = None) -> Any:
         return "[REDACTED]"
     if GOOFISH_ID_RE.match(text) or LONG_NUMERIC_ID_RE.match(text):
         return stable_hash(text)
+    if text.startswith(("ws://", "wss://", "http://", "https://")):
+        text = sanitize_url(text)
+    text = PAYMENT_LINK_RE.sub("[REDACTED_PAYMENT_LINK]", text)
     text = TEXT_SECRET_RE.sub(lambda match: f"{match.group(1)}=[REDACTED]", text)
     text = PHONE_RE.sub("[REDACTED_PHONE]", text)
-    if key and re.search(r"(nick|nickname|name|address|receiverName|receiverAddress)", key, re.IGNORECASE):
+    if key and re.search(r"(nick|nickname|buyerName|sellerName|receiverName|receiverAddress|address)", key, re.IGNORECASE):
         return stable_hash(text) if text else text
     return text
 

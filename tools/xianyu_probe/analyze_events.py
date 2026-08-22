@@ -26,12 +26,16 @@ def load_jsonl(path: Path) -> list[dict[str, Any]]:
 
 def analyze(rows: list[dict[str, Any]], *, window_seconds: int = 10) -> dict[str, Any]:
     markers = [row for row in rows if row.get("type") == "TEST_MARKER"]
-    events = [row for row in rows if row.get("type") == "WS_FRAME"]
+    events = [row for row in rows if row.get("type") in {"WS_FRAME", "BROWSER_EVENT"}]
+    browser_events = [row for row in rows if row.get("type") == "BROWSER_EVENT"]
     all_keys = Counter()
     all_lwps = Counter()
     for event in events:
-        all_lwps[str(event.get("lwp"))] += 1
+        service_or_lwp = event.get("serviceId") or event.get("lwp")
+        all_lwps[str(service_or_lwp)] += 1
         for key in (event.get("interesting_fields") or {}).keys():
+            all_keys[key] += 1
+        for key in (event.get("business_fields") or {}).keys():
             all_keys[key] += 1
 
     marker_sections = []
@@ -63,14 +67,24 @@ def analyze(rows: list[dict[str, Any]], *, window_seconds: int = 10) -> dict[str
 
     relationships = defaultdict(set)
     for event in events:
-        fields = event.get("interesting_fields") or {}
+        fields = {**(event.get("interesting_fields") or {}), **(event.get("business_fields") or {})}
         for key in ("itemId", "item_id", "orderNo", "order_no", "bizOrderId", "tradeId", "trade_id", "sku", "skuId", "status", "amount", "price", "cid"):
             if key in fields:
                 relationships[key].add(json.dumps(fields[key], ensure_ascii=False, sort_keys=True, default=str))
+    message_texts = [
+        str(event.get("message_text"))
+        for event in browser_events
+        if event.get("event_type") == "WS_MESSAGE" and event.get("message_text")
+    ]
 
     return {
         "total_events": len(events),
         "total_markers": len(markers),
+        "browser_event_count": len(browser_events),
+        "browser_hook_active": any(event.get("event_type") == "PAGE_HOOK_ACTIVE" for event in browser_events),
+        "accs_socket_observed": any(event.get("event_type") in {"WS_OPEN", "WS_MESSAGE"} and event.get("is_accs") for event in browser_events),
+        "incoming_frame_received": any(event.get("event_type") == "WS_MESSAGE" for event in browser_events),
+        "xianyu_test_007_matched": any("XIANYU_TEST_007" in text for text in message_texts),
         "lwp_counts": dict(all_lwps),
         "interesting_field_counts": dict(all_keys),
         "stable_relationship_candidates": {key: sorted(values)[:20] for key, values in relationships.items()},
@@ -82,12 +96,14 @@ def compact_event(event: dict[str, Any]) -> dict[str, Any]:
     return {
         "timestamp": event.get("timestamp"),
         "frame_index": event.get("frame_index"),
-        "lwp": event.get("lwp"),
+        "lwp": event.get("lwp") or event.get("serviceId"),
+        "event_type": event.get("event_type"),
         "cid": event.get("cid"),
         "sender_id": event.get("sender_id"),
+        "message_type": event.get("message_type"),
         "likely_message": event.get("likely_message"),
         "likely_trade_event": event.get("likely_trade_event"),
-        "interesting_fields": event.get("interesting_fields") or {},
+        "interesting_fields": event.get("interesting_fields") or event.get("business_fields") or {},
     }
 
 
@@ -97,6 +113,10 @@ def write_markdown(analysis: dict[str, Any], path: Path) -> None:
         "",
         f"- Total events: {analysis['total_events']}",
         f"- Total markers: {analysis['total_markers']}",
+        f"- Browser hook active: {analysis['browser_hook_active']}",
+        f"- ACCS socket observed: {analysis['accs_socket_observed']}",
+        f"- Incoming frame received: {analysis['incoming_frame_received']}",
+        f"- XIANYU_TEST_007 matched: {analysis['xianyu_test_007_matched']}",
         "",
         "## LWP counts",
         "",

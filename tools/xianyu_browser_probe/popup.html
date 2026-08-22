@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>XianYu Read Only</title>
+  <style>
+    :root {
+      color-scheme: light;
+      font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      color: #182026;
+      background: #f6f7f8;
+    }
+    body {
+      width: 320px;
+      margin: 0;
+      padding: 12px;
+      box-sizing: border-box;
+    }
+    h1 {
+      margin: 0 0 10px;
+      font-size: 16px;
+      line-height: 1.3;
+    }
+    .badge {
+      display: inline-flex;
+      align-items: center;
+      min-height: 24px;
+      padding: 0 8px;
+      border-radius: 6px;
+      font-size: 12px;
+      font-weight: 700;
+      color: #0f5132;
+      background: #d1e7dd;
+      border: 1px solid #badbcc;
+    }
+    .panel {
+      margin-top: 10px;
+      padding: 10px;
+      border: 1px solid #d8dee4;
+      border-radius: 8px;
+      background: #ffffff;
+    }
+    .row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      min-height: 26px;
+      font-size: 13px;
+    }
+    .status {
+      font-weight: 700;
+      font-variant-numeric: tabular-nums;
+    }
+    .ok { color: #146c43; }
+    .bad { color: #b42318; }
+    label {
+      display: block;
+      margin-top: 8px;
+      font-size: 12px;
+      color: #4f5b62;
+    }
+    input[type="number"],
+    input[type="password"] {
+      width: 100%;
+      box-sizing: border-box;
+      margin-top: 4px;
+      min-height: 32px;
+      padding: 4px 8px;
+      border: 1px solid #c9d1d9;
+      border-radius: 6px;
+      font-size: 13px;
+    }
+    .toggle {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      margin-top: 10px;
+      font-size: 13px;
+    }
+    button {
+      min-height: 32px;
+      border: 1px solid #8c959f;
+      border-radius: 6px;
+      background: #ffffff;
+      color: #182026;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .buttons {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 8px;
+      margin-top: 10px;
+    }
+    .hint {
+      margin-top: 8px;
+      font-size: 12px;
+      line-height: 1.45;
+      color: #57606a;
+    }
+  </style>
+</head>
+<body>
+  <h1>闲鱼事件桥接</h1>
+  <span class="badge">READ ONLY</span>
+
+  <div class="panel">
+    <div class="row"><span>Probe receiver</span><span id="receiver" class="status bad">DISCONNECTED</span></div>
+    <div class="row"><span>Page hook</span><span id="hook" class="status bad">INACTIVE</span></div>
+    <div class="row"><span>Observed WebSockets</span><span id="wsCount" class="status">0</span></div>
+    <div class="row"><span>ACCS WebSocket</span><span id="accs" class="status bad">NOT FOUND</span></div>
+    <div class="row"><span>捕获事件数</span><span id="events" class="status">0</span></div>
+    <div class="row"><span>最后事件时间</span><span id="lastTime" class="status">-</span></div>
+  </div>
+
+  <div class="panel">
+    <label for="port">Receiver 端口</label>
+    <input id="port" type="number" min="1" max="65535" inputmode="numeric">
+    <label for="receiverKey">本次 Receiver key</label>
+    <input id="receiverKey" type="password" autocomplete="off">
+    <label class="toggle">
+      <input id="capture" type="checkbox">
+      <span>Capture 开关</span>
+    </label>
+    <div class="buttons">
+      <button id="save">保存</button>
+      <button id="reset">清零</button>
+    </div>
+    <div id="error" class="hint"></div>
+  </div>
+
+  <script src="popup.js"></script>
+</body>
+</html>
