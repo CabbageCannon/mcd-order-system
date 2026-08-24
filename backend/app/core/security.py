@@ -7,15 +7,18 @@ import jwt
 from fastapi import Depends
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
-from app.core.config import settings
+from app.core.config import AdminPasswordHashFormatError, Settings, settings
 from app.core.errors import BusinessError
 
 _bearer = HTTPBearer(auto_error=False)
 
 
-def verify_admin_password(password: str) -> bool:
+def verify_admin_password(password: str, config: Settings | None = None) -> bool:
+    active_config = config or settings
     try:
-        return bcrypt.checkpw(password.encode("utf-8"), settings.runtime_admin_password_hash)
+        return bcrypt.checkpw(password.encode("utf-8"), active_config.runtime_admin_password_hash)
+    except AdminPasswordHashFormatError:
+        raise
     except ValueError:
         return False
 
@@ -35,4 +38,3 @@ def require_admin(credentials: HTTPAuthorizationCredentials | None = Depends(_be
     if payload.get("sub") != settings.admin_username:
         raise BusinessError("ADMIN_AUTH_INVALID", "管理员身份无效。", 401)
     return settings.admin_username
-

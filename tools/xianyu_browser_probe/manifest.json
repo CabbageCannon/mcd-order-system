@@ -1,0 +1,28 @@
+{
+  "manifest_version": 3,
+  "name": "XianYu Read-Only Event Bridge",
+  "version": "0.1.0",
+  "description": "Read-only local event bridge for the logged-in XianYu web page.",
+  "permissions": ["storage"],
+  "host_permissions": ["http://127.0.0.1:8765/*"],
+  "action": {
+    "default_popup": "popup.html",
+    "default_title": "XianYu Read Only"
+  },
+  "background": {
+    "service_worker": "service_worker.js"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://www.goofish.com/*"],
+      "js": ["main_hook.js"],
+      "run_at": "document_start",
+      "world": "MAIN"
+    },
+    {
+      "matches": ["https://www.goofish.com/*"],
+      "js": ["isolated_bridge.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

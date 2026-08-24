@@ -7,7 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
-from app.core.config import settings
+from app.core.config import AdminPasswordHashFormatError, settings
 from app.core.errors import BusinessError
 from app.core.security import create_access_token, require_admin, verify_admin_password
 from app.db.session import get_db
@@ -49,6 +49,7 @@ def variant_payload(variant: ProductVariant) -> dict[str, Any]:
         "drink_product_name": variant.drink_product_name, "size_code": variant.size_code, "size_name": variant.size_name,
         "expected_cost": variant.expected_cost, "max_fulfillment_cost": variant.max_fulfillment_cost,
         "is_active": variant.is_active, "provider_metadata": variant.provider_metadata,
+        "match_hints": variant.match_hints,
         "created_at": variant.created_at, "updated_at": variant.updated_at,
     }
 
@@ -108,7 +109,11 @@ def commit_or_conflict(db: Session, duplicate_message: str) -> None:
 
 @router.post("/login")
 def login(body: LoginRequest):
-    if body.username != settings.admin_username or not verify_admin_password(body.password):
+    try:
+        password_is_valid = verify_admin_password(body.password)
+    except AdminPasswordHashFormatError as error:
+        raise BusinessError("ADMIN_PASSWORD_HASH_FORMAT_INVALID", "服务器认证配置错误。", 500) from error
+    if body.username != settings.admin_username or not password_is_valid:
         raise BusinessError("INVALID_CREDENTIALS", "用户名或密码错误。", 401)
     return {"access_token": create_access_token(body.username), "token_type": "bearer"}
 
@@ -116,6 +121,23 @@ def login(body: LoginRequest):
 @router.get("/dashboard")
 def dashboard(db: Session = Depends(get_db), _: str = Depends(require_admin)):
     return service(db).dashboard()
+
+
+@router.get("/settings/summary")
+def settings_summary(_: str = Depends(require_admin)):
+    summary = settings.safe_summary()
+    return {
+        "mcd_mcp_token_configured": summary["mcd_mcp_token_configured"],
+        "llm_provider": settings.llm_provider,
+        "llm_model": settings.llm_model if settings.llm_api_key else "",
+        "llm_api_key_configured": bool(settings.llm_api_key),
+        "jwt_secret_configured": not summary["jwt_secret_using_default"],
+        "min_profit_cents": settings.min_profit_cents,
+        "allow_live_order_creation": settings.allow_live_order_creation,
+        "allow_with_order_card_purchase": settings.allow_with_order_card_purchase,
+        "max_agent_steps": settings.max_agent_steps,
+        "max_order_status_query_attempts": settings.max_order_status_query_attempts,
+    }
 
 
 @router.get("/orders")
@@ -329,4 +351,3 @@ def update_customization_option(option_id: int, body: CustomizationOptionUpdate,
     db.commit()
     db.refresh(option)
     return option_payload(option)
-
